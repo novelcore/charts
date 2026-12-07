@@ -222,6 +222,7 @@ class TestGolden(Base):
         ok(self, r)
         after = c.load_wft()
         del after["metadata"]["annotations"][ANN]
+        del after["spec"]["podMetadata"]  # the seal's other write: the cost labels (PRD kaos#2649 AC-46)
         self.assertEqual(after, before)
         self.assertNotIn("platform.kubecore.io/source-commit", before["metadata"]["annotations"])
 
@@ -558,6 +559,25 @@ class TestRealEngine(Base):
 
 class TestStrip(Base):
     """3.3 step 2 and step 1."""
+
+    def test_pod_metadata_carries_the_pipeline_label(self):  # PRD kaos#2649 AC-46
+        c = self.case()
+        c.wft["spec"].pop("podMetadata", None)
+        w = ok(self, c.run()) and c.load_wft()
+        want = "%s-%s" % (c.ctx["project"], c.ctx["app"])
+        self.assertEqual(w["spec"]["podMetadata"]["labels"]["platform.kubecore.io/pipeline"], want)
+        self.assertEqual(w["spec"]["podMetadata"]["labels"]["platform.kubecore.io/project"], c.ctx["project"])
+
+    def test_forged_pod_metadata_keys_are_replaced_and_app_labels_stay(self):
+        c = self.case()
+        c.wft["spec"]["podMetadata"] = {"labels": {"platform.kubecore.io/pipeline": "other-app", "ui.kubecore.io/x": "1", "team": "ml"},
+                                        "annotations": {"platform.kubecore.io/y": "1"}}
+        w = ok(self, c.run()) and c.load_wft()
+        pm = w["spec"]["podMetadata"]
+        self.assertEqual(pm["labels"]["platform.kubecore.io/pipeline"], "%s-%s" % (c.ctx["project"], c.ctx["app"]))
+        self.assertNotIn("ui.kubecore.io/x", pm["labels"])
+        self.assertEqual(pm["labels"]["team"], "ml")
+        self.assertNotIn("annotations", pm)
 
     def test_forged_ui_keys_are_deleted_in_all_four_places(self):
         c = self.case()
