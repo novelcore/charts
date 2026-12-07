@@ -363,6 +363,34 @@ def strip_forged(wft, ctx, engine):
         raise refuse("metadata.namespace is not the app's runtime namespace; the render must not set it")
 
 
+def stamp_pod_labels(wft, ctx):
+    """Cost attribution (PRD novelcore/kaos#2649 AC-46): every step pod carries platform.kubecore.io/pipeline
+    ({project}-{app}, the value the cost rules and the k8smlapp composition use) and the project label. The
+    template's spec.podMetadata is the platform's: a ui.* or platform.* key the render wrote there is dropped,
+    the two trusted labels are set, and the app's own other pod labels stay."""
+    spec = wft["spec"]
+    pm = spec.get("podMetadata")
+    if pm is None:
+        pm = spec["podMetadata"] = {}
+    if not isinstance(pm, dict):
+        raise platform_fault("spec.podMetadata is not a mapping")
+    for key in ("labels", "annotations"):
+        d = pm.get(key)
+        if d is None:
+            d = pm[key] = {}
+        if not isinstance(d, dict):
+            raise platform_fault(f"spec.podMetadata.{key} is not a mapping")
+        for k in list(d):
+            if not isinstance(k, str):
+                raise platform_fault(f"spec.podMetadata.{key} has a key that is not text")
+            if k.startswith(("ui.kubecore.io/", "platform.kubecore.io/")):
+                del d[k]
+    pm["labels"]["platform.kubecore.io/project"] = ctx["project"]
+    pm["labels"]["platform.kubecore.io/pipeline"] = f"{ctx['project']}-{ctx['app']}"
+    if not pm["annotations"]:
+        del pm["annotations"]
+
+
 # ---- the step table ------------------------------------------------------------------------------------------------
 
 def check_step_table(steps, wft):
@@ -1226,6 +1254,7 @@ def seal(args, notes):
     check_identity(wft, args.engine, args.source_commit)
     # step 2
     strip_forged(wft, ctx, args.engine)
+    stamp_pod_labels(wft, ctx)
     params_list = wft["spec"]["arguments"]["parameters"]
     param_names = [p["name"] for p in params_list]
     check_step_table(steps, wft)
