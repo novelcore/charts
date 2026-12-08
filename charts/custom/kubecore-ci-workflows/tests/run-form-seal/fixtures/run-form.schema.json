@@ -192,6 +192,13 @@
           "type": "integer",
           "maximum": 43200
         },
+        "usedBy": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/name"
+          }
+        },
         "optionDefaults": {
           "type": "object",
           "maxProperties": 64,

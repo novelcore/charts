@@ -76,7 +76,8 @@ TIERS = ("basic", "advanced", "hidden")
 FIELD_TYPES = ("string", "integer", "number", "boolean", "enum", "duration", "yaml", "text")
 FIELD_SOURCES = ("info", "group", "config", "input", "run-setting", "advanced", "platform")
 FIELD_KEYS = {"name", "group", "type", "picker", "source", "label", "tier", "platform", "step", "showIf", "minimum",
-              "maximum", "pattern", "minMinutes", "maxMinutes", "optionDefaults"}
+              "maximum", "pattern", "minMinutes", "maxMinutes", "optionDefaults", "usedBy"}
+CONFIG_ARG_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*)=[{][{]workflow[.]parameters[.]([A-Za-z0-9_.-]+)[}][}]$")
 FIELD_REQUIRED = ("name", "group", "type", "tier", "platform", "source")
 STEP_KEYS = {"name", "kind", "classField", "default", "offered", "refused", "walltimeField", "checkpointField",
              "promoteFields", "showIf"}
@@ -871,6 +872,29 @@ def _roles(params, rank, step_names):
     return roles, steps
 
 
+def config_paths(wft):
+    """Parameter name -> the config path the compose-and-validate step binds it to.
+
+    The template's leading arguments are `<config.path>=<workflow parameter reference>`, up to the first `--flag`.
+    Only a whole-value binding counts; anything else is left out (a field is never matched by its name)."""
+    out = {}
+    for t in wft["spec"].get("templates") or []:
+        if isinstance(t, dict) and t.get("name") == "compose-and-validate":
+            for a in (t.get("container") or {}).get("args") or []:
+                if not isinstance(a, str) or a.startswith("--"):
+                    break
+                m = CONFIG_ARG_RE.match(a)
+                if m:
+                    out.setdefault(m.group(2), m.group(1))
+    return out
+
+
+def used_by(path, steps):
+    """The steps whose declared `reads` name the config section of `path` (or a prefix of it), in step order."""
+    return [s["name"] for s in steps
+            if any(isinstance(r, str) and (path == r or path.startswith(r + ".")) for r in s.get("reads") or [])]
+
+
 def build_form(wft, ctx, form_data, steps, form_yaml, raw_parts, roles, step_of, notes):
     """Fields, groups, machines and steps (before the stamp). Returns the form without `version` and `stamp`."""
     params = wft["spec"]["arguments"]["parameters"]
@@ -920,6 +944,14 @@ def build_form(wft, ctx, form_data, steps, form_yaml, raw_parts, roles, step_of,
             f["label"] = f"Promote {n[len('promote-'):] if n.startswith('promote-') else n}"
         fields.append(f)
     by = {f["name"]: f for f in fields}
+
+    # -- usedBy: the steps whose declared reads cover the field's config path (omitted when none does)
+    paths = config_paths(wft)
+    for f in fields:
+        if f["source"] in ("config", "group") and f["name"] in paths:
+            users = used_by(paths[f["name"]], steps)
+            if users:
+                f["usedBy"] = users
 
     # -- _form.yaml
     declared = {g["id"]: g for g in form_yaml["groups"]}
@@ -1121,6 +1153,10 @@ def check_form(form, params, wft_names):
             raise bad("has a minMinutes below 1")
         if "maxMinutes" in f and not (_is_int(f["maxMinutes"]) and f["maxMinutes"] <= MAX_MINUTES):
             raise bad("has a maxMinutes over 43200")
+        ub = f.get("usedBy")
+        if ub is not None and not (isinstance(ub, list) and 0 < len(ub) <= MAX_STEPS and all(
+                isinstance(x, str) and NAME_RE.match(x) for x in ub)):
+            raise bad("has a usedBy that is not a list of step names")
         od = f.get("optionDefaults")
         if od is not None and not (isinstance(od, dict) and len(od) <= MAX_OPTIONS and all(
                 isinstance(o, dict) and all(isinstance(v, str) and len(v) <= MAX_OPTION_VALUE for v in o.values())
