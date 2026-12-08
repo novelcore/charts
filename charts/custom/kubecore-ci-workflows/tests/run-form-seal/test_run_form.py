@@ -28,7 +28,7 @@ from seal_fixtures import (CHART, COMMIT, COMMIT2, ENGINE, HERE, MARKER, NAMESPA
                            form_data)
 
 SCHEMA = HERE / "fixtures" / "run-form.schema.json"
-SCHEMA_SHA256 = "c2a0f870e2f82f37a75c126c9c7087b1c36886973aa30a12da0281ab978f3098"
+SCHEMA_SHA256 = "df3b9a91937832a32428db8cb2c39932cf841e5ec71a7f6f240a08f57fb333c4"
 ANN = "ui.kubecore.io/run-form"
 UPDATE = bool(os.environ.get("UPDATE_GOLDEN"))
 
@@ -494,6 +494,61 @@ class RealCase(Case):
         self.steps = json.loads((d / "steps.json").read_text())
         self.form_data = json.loads((d / "form-data.json").read_text())
         self.engine = "0.9.9"
+
+
+class TestUsedBy(Base):
+    """PRD novelcore/kaos#2649 F-74: each config field carries the steps whose declared reads cover its section."""
+
+    VISION_STEPS = [
+        {"name": "prepare-data", "reads": ["data"]},
+        {"name": "model-training", "reads": ["train", "experiment"]},
+        {"name": "qat-finetune", "reads": ["train.qat"]},
+        {"name": "model-quantization", "reads": ["quantization"]},
+        {"name": "model-registration", "reads": []},
+    ]
+
+    def test_used_by_matches_a_section_or_a_dotted_prefix_in_step_order(self):
+        m = load_module()
+        self.assertEqual(m.used_by("train.epochs", self.VISION_STEPS), ["model-training"])
+        self.assertEqual(m.used_by("train.qat.epochs", self.VISION_STEPS), ["model-training", "qat-finetune"])
+        self.assertEqual(m.used_by("quantization.mode", self.VISION_STEPS), ["model-quantization"])
+        self.assertEqual(m.used_by("train", self.VISION_STEPS), ["model-training"])  # "train.qat" is longer: no match
+        self.assertEqual(m.used_by("trainer.x", self.VISION_STEPS), [])  # a name prefix is not a path prefix
+        self.assertEqual(m.used_by("serving.port", self.VISION_STEPS), [])  # no step declares it: nothing, no guess
+
+    def test_config_paths_come_only_from_the_leading_bindings_of_compose_and_validate(self):
+        m = load_module()
+        wft = {"spec": {"templates": [
+            {"name": "other", "container": {"args": ["x.y={{workflow.parameters.not-this}}"]}},
+            {"name": "compose-and-validate", "container": {"args": [
+                "train.qat.epochs={{workflow.parameters.train-qat-epochs}}",
+                "model={{workflow.parameters.model}}",
+                "train/optimizer={{workflow.parameters.train-optimizer}}",
+                "not a binding",
+                "--walltime", "train={{workflow.parameters.train-walltime}}"]}}]}}
+        self.assertEqual(m.config_paths(wft), {"train-qat-epochs": "train.qat.epochs", "model": "model",
+                                             "train-optimizer": "train.optimizer"})
+        self.assertEqual(m.used_by(m.config_paths(wft)["train-optimizer"], self.VISION_STEPS), ["model-training"])
+
+    def test_a_field_is_served_with_its_users_and_without_when_none_reads_it(self):
+        c = RealCase("extended-app")
+        self.addCleanup(shutil.rmtree, c.root, ignore_errors=True)
+        form = ok(self, c.run())
+        self.assertEqual(field(form, "optim-lr")["usedBy"], ["train"])
+        self.assertEqual(field(form, "model-width")["usedBy"], ["train"])
+        self.assertEqual(field(form, "experiment-name")["usedBy"], ["hello-world"])
+        self.assertNotIn("usedBy", field(form, "dataset"))  # no step reads `dataset`
+        for f in form["fields"]:
+            if f["source"] not in ("config", "group"):
+                self.assertNotIn("usedBy", f)
+
+    def test_a_form_without_reads_gets_no_used_by(self):
+        c = RealCase("extended-app")
+        self.addCleanup(shutil.rmtree, c.root, ignore_errors=True)
+        for st in c.steps:
+            st["reads"] = []
+        form = ok(self, c.run())
+        self.assertFalse([f["name"] for f in form["fields"] if "usedBy" in f])
 
 
 class TestRealEngine(Base):
