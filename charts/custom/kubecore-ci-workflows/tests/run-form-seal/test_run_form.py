@@ -523,9 +523,12 @@ class TestUsedBy(Base):
             {"name": "compose-and-validate", "container": {"args": [
                 "train.qat.epochs={{workflow.parameters.train-qat-epochs}}",
                 "model={{workflow.parameters.model}}",
+                "train/optimizer={{workflow.parameters.train-optimizer}}",
                 "not a binding",
                 "--walltime", "train={{workflow.parameters.train-walltime}}"]}}]}}
-        self.assertEqual(m.config_paths(wft), {"train-qat-epochs": "train.qat.epochs", "model": "model"})
+        self.assertEqual(m.config_paths(wft), {"train-qat-epochs": "train.qat.epochs", "model": "model",
+                                             "train-optimizer": "train.optimizer"})
+        self.assertEqual(m.used_by(m.config_paths(wft)["train-optimizer"], self.VISION_STEPS), ["model-training"])
 
     def test_a_field_is_served_with_its_users_and_without_when_none_reads_it(self):
         c = RealCase("extended-app")

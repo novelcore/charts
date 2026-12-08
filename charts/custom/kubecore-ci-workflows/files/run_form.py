@@ -77,7 +77,7 @@ FIELD_TYPES = ("string", "integer", "number", "boolean", "enum", "duration", "ya
 FIELD_SOURCES = ("info", "group", "config", "input", "run-setting", "advanced", "platform")
 FIELD_KEYS = {"name", "group", "type", "picker", "source", "label", "tier", "platform", "step", "showIf", "minimum",
               "maximum", "pattern", "minMinutes", "maxMinutes", "optionDefaults", "usedBy"}
-CONFIG_ARG_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*)=[{][{]workflow[.]parameters[.]([A-Za-z0-9_.-]+)[}][}]$")
+CONFIG_ARG_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_./-]*)=[{][{]workflow[.]parameters[.]([A-Za-z0-9_.-]+)[}][}]$")
 FIELD_REQUIRED = ("name", "group", "type", "tier", "platform", "source")
 STEP_KEYS = {"name", "kind", "classField", "default", "offered", "refused", "walltimeField", "checkpointField",
              "promoteFields", "showIf"}
@@ -885,7 +885,7 @@ def config_paths(wft):
                     break
                 m = CONFIG_ARG_RE.match(a)
                 if m:
-                    out.setdefault(m.group(2), m.group(1))
+                    out.setdefault(m.group(2), m.group(1).replace("/", "."))  # a nested group picker: train/optimizer
     return out
 
 
