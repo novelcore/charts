@@ -92,9 +92,9 @@ SHOWIF_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+")  # OSR runform/join.go:93
 BARE_VALUE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 # ---- roles (engine H2) -> fields -----------------------------------------------------------------------
-ROLES = ("info", "experiment", "setting", "input", "class", "walltime", "checkpoint-every", "matrix", "parallel",
+ROLES = ("info", "experiment", "setting", "input", "class", "walltime", "lane", "checkpoint-every", "matrix", "parallel",
          "reuse", "start", "target", "promote", "advanced", "platform")
-PER_STEP_ROLES = ("class", "walltime", "checkpoint-every", "matrix", "parallel", "promote")
+PER_STEP_ROLES = ("class", "walltime", "lane", "checkpoint-every", "matrix", "parallel", "promote")
 RAW_TYPES = ("string", "integer", "number", "boolean", "enum")
 FIXED_GROUPS = (  # id, label, tier
     ("info", "Info", "hidden"), ("experiment", "Experiment", "basic"), ("settings", "Settings", "basic"),
@@ -105,7 +105,7 @@ HIDDEN_FIXED = ("info", "platform")
 FORM_YAML_SOURCES = ("config", "group", "input")
 
 # Roles whose fields are labelled "<step>: <label>" (contract §3.5).
-STEP_LABELS = {"class": "machine", "walltime": "time limit", "checkpoint-every": "checkpoint every",
+STEP_LABELS = {"class": "machine", "walltime": "time limit", "lane": "lane", "checkpoint-every": "checkpoint every",
                "matrix": "runs", "parallel": "at the same time"}
 
 # ---- trusted values of platform.kubecore.io/* keys (contract §3.3 step 2) -------------------------------
@@ -901,6 +901,7 @@ def build_form(wft, ctx, form_data, steps, form_yaml, raw_parts, roles, step_of,
     types, option_defaults, leaf_options, group_params = raw_parts
     machines = build_machines(ctx)
     machine_names = {m["name"] for m in machines}
+    hpc_machines = {m["name"] for m in machines if m["kind"] == "hpc"}
     step_names = [s["name"] for s in steps]
     param_names = {p["name"] for p in params}
 
@@ -927,6 +928,8 @@ def build_form(wft, ctx, form_data, steps, form_yaml, raw_parts, roles, step_of,
         elif role in ("walltime", "checkpoint-every"):
             f.update(group="steps", source="run-setting", tier="advanced", type="duration", step=step_of[n],
                      pattern=DURATION_PATTERN, minMinutes=1, maxMinutes=MAX_MINUTES)
+        elif role == "lane":  # a lane name or auto; the app lists the lanes the project may use (PRD 2649 F-76)
+            f.update(group="steps", source="run-setting", tier="advanced", type="string", step=step_of[n])
         elif role == "matrix":
             f.update(group="steps", source="run-setting", tier="advanced", type="text", step=step_of[n])
         elif role == "parallel":
@@ -1074,6 +1077,11 @@ def build_form(wft, ctx, form_data, steps, form_yaml, raw_parts, roles, step_of,
                 raise platform_fault(f"--form-data gives step {q(n)} more than one {role} parameter")
             if got:
                 st[key] = got[0]
+        lanes = of("lane")  # HPC steps only: a lane is a Slurm lane, a cluster step has none (PRD 2649 F-76)
+        if len(lanes) > 1:
+            raise platform_fault(f"--form-data gives step {q(n)} more than one lane parameter")
+        if lanes and not (set(st["offered"]) & hpc_machines):
+            raise platform_fault(f"--form-data gives step {q(n)} a lane but the step is offered no HPC class")
         pf = of("promote")
         if pf:
             st["promoteFields"] = pf
