@@ -278,10 +278,10 @@ class TestBuild(Base):
                          ("run-setting", "enum", "machine", "steps", "basic", "prep", "prep: machine"))
 
     def test_role_walltime_and_checkpoint(self):
-        for name, label in (("prep-walltime", "prep: time limit"), ("train-checkpoint-every", "train: checkpoint every")):
+        for name, label, pat in (("prep-walltime", "prep: time limit", "^[1-9][0-9]{0,5}[mh]?$"), ("train-checkpoint-every", "train: checkpoint every", "^[0-9]+[mh]?$")):
             f = field(self.form, name)
             self.assertEqual((f["type"], f["tier"], f["group"], f["pattern"], f["minMinutes"], f["maxMinutes"], f["label"]),
-                             ("duration", "advanced", "steps", "^[0-9]+[mh]?$", 1, 43200, label))
+                             ("duration", "advanced", "steps", pat, 1, 43200, label))
 
     def test_role_matrix_parallel(self):
         m, p = field(self.form, "train-matrix"), field(self.form, "train-parallel")
@@ -1503,6 +1503,85 @@ class TestOsrOracle(Base):
                             "./internal/readapi/runform/"], cwd=osr, capture_output=True, text=True,
                            env={**os.environ, "SEAL_ORACLE_CASES": str(out / "cases.json")}, timeout=600)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+class TestLaneRole(Base):
+    """PRD 2649 F-76: an HPC step carries a time limit and a lane (role "lane", auto by default); a cluster step none."""
+
+    def with_lane(self, step_name="train", default="auto"):
+        c = self.case()
+        c.wft["spec"]["arguments"]["parameters"].append(
+            {"name": f"{step_name}-lane", "value": default, "description": "the lane"})
+        c.form_data["rank"][f"{step_name}-lane"] = {"role": "lane", "step": step_name, "sort": [90, 0]}
+        c.form_data["rendered"].append(f"{step_name}-lane")
+        return c
+
+    def test_lane_field_on_an_hpc_step(self):
+        form = ok(self, self.with_lane().run())
+        f = field(form, "train-lane")
+        self.assertEqual((f["type"], f["source"], f["group"], f["tier"], f["step"], f["label"], f["platform"]),
+                         ("string", "run-setting", "steps", "advanced", "train", "train: lane", False))
+        self.assertEqual(f["name"], "train-lane")
+        self.assertNotIn("picker", f)
+        wt = field(form, "train-walltime")  # the time limit sits next to it, with its own name
+        self.assertEqual((wt["type"], wt["step"], wt["label"]), ("duration", "train", "train: time limit"))
+        self.assertEqual(step(form, "train")["walltimeField"], "train-walltime")
+
+    def test_lane_default_is_auto_and_the_step_keys_are_unchanged(self):
+        form = ok(self, self.with_lane().run())
+        c = self.with_lane()
+        r = c.run()
+        wft_param = next(p for p in c.load_wft()["spec"]["arguments"]["parameters"] if p["name"] == "train-lane")
+        self.assertEqual(wft_param["value"], "auto")
+        self.assertLessEqual(set(step(form, "train")), {"name", "kind", "classField", "default", "offered", "refused",
+                                                        "walltimeField", "checkpointField", "promoteFields", "showIf"})
+        self.assertEqual(r.rc, 0)
+
+    def test_lane_follows_the_step_showif(self):
+        form = ok(self, self.with_lane("evaluate").run())
+        self.assertEqual(field(form, "evaluate-lane")["showIf"], 'optimizer == "adam"')
+
+    def test_lane_param_must_be_named_step_dash_lane(self):
+        c = self.case()
+        c.wft["spec"]["arguments"]["parameters"].append({"name": "train-queue", "value": "auto", "description": "x"})
+        c.form_data["rank"]["train-queue"] = {"role": "lane", "step": "train", "sort": [90, 0]}
+        c.form_data["rendered"].append("train-queue")
+        self.refused(c.run(), 3, "train-lane")
+
+    def test_lane_default_is_auto_or_a_lane_name(self):
+        ok(self, self.with_lane(default="gold_2").run())
+        self.refused(self.with_lane(default="not a lane!").run(), 3, "neither auto nor a lane name")
+
+    def test_walltime_pattern_is_the_operators(self):
+        form = ok(self, self.with_lane().run())
+        self.assertEqual(field(form, "train-walltime")["pattern"], "^[1-9][0-9]{0,5}[mh]?$")
+
+    def test_lane_on_a_cluster_only_step_is_a_platform_fault(self):
+        c = self.with_lane("prep")  # prep is offered no HPC class
+        self.refused(c.run(), 3, "lane")
+
+    def test_lane_on_a_pinned_step_is_a_platform_fault(self):
+        self.refused(self.with_lane("report").run(), 3, "lane")
+
+    def test_lane_on_an_unknown_step_is_a_platform_fault(self):
+        self.refused(self.with_lane("ghost").run(), 3)
+
+    def test_two_lanes_on_one_step_are_a_platform_fault(self):
+        c = self.with_lane()
+        c.wft["spec"]["arguments"]["parameters"].append({"name": "train-lane2", "value": "auto", "description": "x"})
+        c.form_data["rank"]["train-lane2"] = {"role": "lane", "step": "train", "sort": [91, 0]}
+        c.form_data["rendered"].append("train-lane2")
+        self.refused(c.run(), 3, "lane")
+
+    def test_cluster_only_context_refuses_any_lane(self):
+        c = self.case(hpc=False)
+        c.wft["spec"]["arguments"]["parameters"].append({"name": "train-lane", "value": "auto", "description": "x"})
+        c.form_data["rank"]["train-lane"] = {"role": "lane", "step": "train", "sort": [90, 0]}
+        self.refused(c.run(), 3, "lane")
+
+    def test_no_lane_without_the_role(self):
+        form = ok(self, self.case().run())
+        self.assertFalse([f for f in form["fields"] if f["name"].endswith("-lane")])
 
 
 if __name__ == "__main__":
