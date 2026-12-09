@@ -278,10 +278,10 @@ class TestBuild(Base):
                          ("run-setting", "enum", "machine", "steps", "basic", "prep", "prep: machine"))
 
     def test_role_walltime_and_checkpoint(self):
-        for name, label in (("prep-walltime", "prep: time limit"), ("train-checkpoint-every", "train: checkpoint every")):
+        for name, label, pat in (("prep-walltime", "prep: time limit", "^[1-9][0-9]{0,5}[mh]?$"), ("train-checkpoint-every", "train: checkpoint every", "^[0-9]+[mh]?$")):
             f = field(self.form, name)
             self.assertEqual((f["type"], f["tier"], f["group"], f["pattern"], f["minMinutes"], f["maxMinutes"], f["label"]),
-                             ("duration", "advanced", "steps", "^[0-9]+[mh]?$", 1, 43200, label))
+                             ("duration", "advanced", "steps", pat, 1, 43200, label))
 
     def test_role_matrix_parallel(self):
         m, p = field(self.form, "train-matrix"), field(self.form, "train-parallel")
@@ -1540,6 +1540,21 @@ class TestLaneRole(Base):
     def test_lane_follows_the_step_showif(self):
         form = ok(self, self.with_lane("evaluate").run())
         self.assertEqual(field(form, "evaluate-lane")["showIf"], 'optimizer == "adam"')
+
+    def test_lane_param_must_be_named_step_dash_lane(self):
+        c = self.case()
+        c.wft["spec"]["arguments"]["parameters"].append({"name": "train-queue", "value": "auto", "description": "x"})
+        c.form_data["rank"]["train-queue"] = {"role": "lane", "step": "train", "sort": [90, 0]}
+        c.form_data["rendered"].append("train-queue")
+        self.refused(c.run(), 3, "train-lane")
+
+    def test_lane_default_is_auto_or_a_lane_name(self):
+        ok(self, self.with_lane(default="gold_2").run())
+        self.refused(self.with_lane(default="not a lane!").run(), 3, "neither auto nor a lane name")
+
+    def test_walltime_pattern_is_the_operators(self):
+        form = ok(self, self.with_lane().run())
+        self.assertEqual(field(form, "train-walltime")["pattern"], "^[1-9][0-9]{0,5}[mh]?$")
 
     def test_lane_on_a_cluster_only_step_is_a_platform_fault(self):
         c = self.with_lane("prep")  # prep is offered no HPC class
