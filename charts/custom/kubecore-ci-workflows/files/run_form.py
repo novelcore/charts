@@ -83,7 +83,7 @@ STEP_KEYS = {"name", "kind", "classField", "default", "offered", "refused", "wal
              "promoteFields", "showIf", "produces"}
 PRODUCES_TYPES = ("model", "dataset", "artifact")
 MAX_PRODUCES = 16  # outputs per step the run form carries
-MAX_PRODUCES_NAME = 128
+MAX_PRODUCES_NAME = 128  # bytes of UTF-8
 STEP_REQUIRED = ("name", "kind", "classField", "default", "offered", "refused")
 MACHINE_KEYS = {"name", "tier", "machineType", "accelerator", "allocatable", "description", "kind", "hpc"}
 MACHINE_REQUIRED = ("name", "tier", "machineType", "accelerator", "allocatable", "description", "kind")
@@ -570,6 +570,13 @@ def _label_ok(label, where):
 
 def has_control(s):
     return any(ord(c) <= 0x1F or ord(c) == 0x7F for c in s)
+
+
+def has_bidi(s):
+    """Unicode controls and bidi overrides/isolates (C1, zero-width and direction marks, line/paragraph separators)."""
+    return any(0x80 <= ord(c) <= 0x9F or ord(c) in (0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0x2028, 0x2029, 0x2060,
+                                                      0xFEFF) or 0x202A <= ord(c) <= 0x202E or 0x2066 <= ord(c) <= 0x2069
+               for c in s)
 
 
 def read_form_yaml(config_dir):
@@ -1101,15 +1108,16 @@ def build_form(wft, ctx, form_data, steps, form_yaml, raw_parts, roles, step_of,
             st["showIf"] = sh
         pr = []  # display only: an entry the console cannot draw is dropped with a warning, never a failed build
         for e in s.get("produces", []):
-            if not (e["name"] and len(e["name"]) <= MAX_PRODUCES_NAME and e["type"] in PRODUCES_TYPES):
-                print(f"run form: warning: step {q(n)} produces {q(e['name'][:MAX_PRODUCES_NAME])} "
-                      f"is not a model, dataset or artifact with a name of 1-{MAX_PRODUCES_NAME} characters; left out",
-                      file=sys.stderr)
+            nm = e["name"]
+            if not (nm and len(nm.encode("utf-8", "replace")) <= MAX_PRODUCES_NAME and e["type"] in PRODUCES_TYPES
+                    and not has_control(nm) and not has_bidi(nm)):
+                notes.append(f"run form: warning: step {q(n)} produces {q(nm[:MAX_PRODUCES_NAME])} is not a model, "
+                             f"dataset or artifact with a plain name of 1-{MAX_PRODUCES_NAME} bytes; left out")
             elif len(pr) >= MAX_PRODUCES:
-                print(f"run form: warning: step {q(n)} produces more than {MAX_PRODUCES} outputs; "
-                      f"{q(e['name'])} left out", file=sys.stderr)
+                notes.append(f"run form: warning: step {q(n)} produces more than {MAX_PRODUCES} outputs; "
+                             f"{q(nm)} left out")
             else:
-                pr.append({"name": e["name"], "type": e["type"]})
+                pr.append({"name": nm, "type": e["type"]})
         if pr:  # what the step declares it writes, for the console's planned output cards (PRD 2649 AC-59)
             st["produces"] = pr
         out_steps.append(st)
@@ -1359,7 +1367,17 @@ def seal(args, notes):
             commit = live  # the render is unchanged: the commit that last changed the template stays
     f, text, out = sealed(commit)
     # step 8
-    notes.extend(check_sizes(f, out["metadata"]["annotations"]))
+    try:
+        notes.extend(check_sizes(f, out["metadata"]["annotations"]))
+    except SealError:
+        # produces is display only: before refusing, see whether the form fits without it
+        if not any("produces" in s for s in form["steps"]):
+            raise
+        form["steps"] = [{k: v for k, v in s.items() if k != "produces"} for s in form["steps"]]
+        notes.append("run form: warning: the form is over the size limit with the declared outputs; "
+                     "they are left out of the run form")
+        f, text, out = sealed(commit)
+        notes.extend(check_sizes(f, out["metadata"]["annotations"]))
     # step 9
     write_atomic(args.wft, dump_wft(out), mode)
     return (f"run form: sealed ({len(f['fields'])} fields, {len(f['machines'])} machines, {len(f['steps'])} steps, "

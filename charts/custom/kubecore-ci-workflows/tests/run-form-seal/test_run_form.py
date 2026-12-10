@@ -1643,6 +1643,45 @@ class TestProducesCopied(Base):
         self.assertEqual(step(ok(self, r), "train")["produces"], [{"name": "n" * 128, "type": "model"}])
         self.assertIn("warning", r.err)
 
+    def test_name_cap_is_in_utf8_bytes(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": "\u00e9" * 65, "type": "model"}, {"name": "\u00e9" * 64, "type": "model"}]
+        r = c.run()
+        self.assertEqual(step(ok(self, r), "train")["produces"], [{"name": "\u00e9" * 64, "type": "model"}])
+        self.assertIn("warning", r.err)
+
+    def test_control_and_bidi_names_are_dropped(self):
+        c = self.case()
+        bad = ["a\nb", "a\x00b", "a\u202eb", "a\u2066b", "a\u200bb", "a\x85b"]
+        c.steps[1]["produces"] = [{"name": n, "type": "model"} for n in bad] + [{"name": "fine", "type": "model"}]
+        r = c.run()
+        self.assertEqual(step(ok(self, r), "train")["produces"], [{"name": "fine", "type": "model"}])
+        self.assertIn("warning", r.err)
+
+    def test_over_size_drops_every_produces_instead_of_refusing(self):
+        import seal_fixtures
+        c = self.case()
+        for s in c.steps:
+            s["produces"] = [{"name": f"{s['name']}-{i}", "type": "model"} for i in range(16)]
+        full = len(json.dumps(ok(self, c.run()), sort_keys=True, separators=(",", ":")).encode())
+        none = len(json.dumps(ok(self, self.case().run()), sort_keys=True, separators=(",", ":")).encode())
+        self.assertGreater(full, none + 500)
+        src = SEAL.read_text().replace("MAX_ANNOTATION_BYTES = 131072", f"MAX_ANNOTATION_BYTES = {(full + none) // 2}")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "run_form.py").write_text(src)
+        old = seal_fixtures.SEAL
+        seal_fixtures.SEAL = tmp / "run_form.py"
+        self.addCleanup(setattr, seal_fixtures, "SEAL", old)
+        c = self.case()
+        for s in c.steps:
+            s["produces"] = [{"name": f"{s['name']}-{i}", "type": "model"} for i in range(16)]
+        r = c.run()
+        form = ok(self, r)
+        self.assertTrue(all("produces" not in s for s in form["steps"]))
+        self.assertIn("left out of the run form", r.err)
+        self.assertEqual(len(form["steps"]), len(c.steps))
+
     def test_validates_against_the_json_schema(self):
         try:
             import jsonschema
