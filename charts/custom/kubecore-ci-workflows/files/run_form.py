@@ -80,7 +80,8 @@ FIELD_KEYS = {"name", "group", "type", "picker", "source", "label", "tier", "pla
 CONFIG_ARG_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_./-]*)=[{][{]workflow[.]parameters[.]([A-Za-z0-9_.-]+)[}][}]$")
 FIELD_REQUIRED = ("name", "group", "type", "tier", "platform", "source")
 STEP_KEYS = {"name", "kind", "classField", "default", "offered", "refused", "walltimeField", "checkpointField",
-             "promoteFields", "showIf"}
+             "promoteFields", "showIf", "produces"}
+PRODUCES_TYPES = ("model", "dataset", "artifact")
 STEP_REQUIRED = ("name", "kind", "classField", "default", "offered", "refused")
 MACHINE_KEYS = {"name", "tier", "machineType", "accelerator", "allocatable", "description", "kind", "hpc"}
 MACHINE_REQUIRED = ("name", "tier", "machineType", "accelerator", "allocatable", "description", "kind")
@@ -1096,6 +1097,9 @@ def build_form(wft, ctx, form_data, steps, form_yaml, raw_parts, roles, step_of,
         sh = admissible(step_when.get(n), f"step {q(n)}")
         if sh:
             st["showIf"] = sh
+        pr = [{"name": e["name"], "type": e["type"]} for e in s.get("produces", [])]
+        if pr:  # what the step declares it writes, for the console's planned output cards (PRD 2649 AC-59)
+            st["produces"] = pr
         out_steps.append(st)
     return {"fields": fields, "groups": groups, "machines": machines, "steps": out_steps}, W
 
@@ -1188,6 +1192,10 @@ def check_form(form, params, wft_names):
     for s in form["steps"]:
         if not set(s) <= STEP_KEYS or not all(k in s for k in STEP_REQUIRED) or not s["offered"]:
             raise refuse(f"step {q(s['name'])} breaks the schema")
+        if "produces" in s and not (isinstance(s["produces"], list) and s["produces"] and all(
+                isinstance(e, dict) and set(e) == {"name", "type"} and isinstance(e["name"], str) and e["name"]
+                and e["type"] in PRODUCES_TYPES for e in s["produces"])):
+            raise refuse(f"step {q(s['name'])} has produces the schema refuses")
         if "showIf" in s and (len(s["showIf"]) > MAX_SHOWIF or has_control(s["showIf"])):
             raise refuse(f"step {q(s['name'])} has a showIf the schema or OSR refuses")
     machine_names = {m["name"] for m in form["machines"]}
