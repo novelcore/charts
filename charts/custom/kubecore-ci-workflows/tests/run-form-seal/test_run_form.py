@@ -28,7 +28,7 @@ from seal_fixtures import (CHART, COMMIT, COMMIT2, ENGINE, HERE, MARKER, NAMESPA
                            form_data)
 
 SCHEMA = HERE / "fixtures" / "run-form.schema.json"
-SCHEMA_SHA256 = "df3b9a91937832a32428db8cb2c39932cf841e5ec71a7f6f240a08f57fb333c4"
+SCHEMA_SHA256 = "1a4ba3d0d3a332759a2da07140b007f7ca611127beb3863d6bf441c2b9ebb01e"
 ANN = "ui.kubecore.io/run-form"
 UPDATE = bool(os.environ.get("UPDATE_GOLDEN"))
 
@@ -1534,7 +1534,8 @@ class TestLaneRole(Base):
         wft_param = next(p for p in c.load_wft()["spec"]["arguments"]["parameters"] if p["name"] == "train-lane")
         self.assertEqual(wft_param["value"], "auto")
         self.assertLessEqual(set(step(form, "train")), {"name", "kind", "classField", "default", "offered", "refused",
-                                                        "walltimeField", "checkpointField", "promoteFields", "showIf"})
+                                                        "walltimeField", "checkpointField", "promoteFields", "showIf",
+                                                        "produces"})
         self.assertEqual(r.rc, 0)
 
     def test_lane_follows_the_step_showif(self):
@@ -1582,6 +1583,111 @@ class TestLaneRole(Base):
     def test_no_lane_without_the_role(self):
         form = ok(self, self.case().run())
         self.assertFalse([f for f in form["fields"] if f["name"].endswith("-lane")])
+
+
+class TestProducesCopied(Base):
+    """PRD 2649 AC-59: the seal copies each step's declared produces, verbatim, so the console can draw planned cards."""
+
+    def sealed(self):
+        c = self.case()
+        c.steps[0]["produces"] = [{"name": "cleaned", "type": "dataset"}]  # prep: a dataset
+        c.steps[1]["produces"] = [{"name": "champion", "type": "model"}, {"name": "qat", "type": "model"}]  # train: models
+        c.steps[2]["produces"] = []  # evaluate: nothing declared
+        return ok(self, c.run())
+
+    def test_step_with_a_model(self):
+        self.assertEqual(step(self.sealed(), "train")["produces"],
+                         [{"name": "champion", "type": "model"}, {"name": "qat", "type": "model"}])
+
+    def test_step_with_a_dataset(self):
+        self.assertEqual(step(self.sealed(), "prep")["produces"], [{"name": "cleaned", "type": "dataset"}])
+
+    def test_step_with_none_has_no_key(self):
+        form = self.sealed()
+        self.assertNotIn("produces", step(form, "evaluate"))
+        c = self.case()
+        del c.steps[2]["produces"]  # an older step table without the key
+        self.assertNotIn("produces", step(ok(self, c.run()), "evaluate"))
+
+    def test_only_name_and_type_are_copied(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": "champion", "type": "model", "path": "/x", "extra": 1}]
+        self.assertEqual(step(ok(self, c.run()), "train")["produces"], [{"name": "champion", "type": "model"}])
+
+    def test_unknown_type_is_dropped_with_a_warning_and_the_build_seals(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": "x", "type": "metric"}, {"name": "champion", "type": "model"}]
+        r = c.run()
+        self.assertEqual(step(ok(self, r), "train")["produces"], [{"name": "champion", "type": "model"}])
+        self.assertIn("warning", r.err)
+
+    def test_step_whose_outputs_all_drop_has_no_key(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": "x", "type": "metric"}, {"name": "", "type": "model"}]
+        r = c.run()
+        self.assertNotIn("produces", step(ok(self, r), "train"))
+        self.assertIn("warning", r.err)
+
+    def test_at_most_16_outputs_per_step(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": f"m{i}", "type": "model"} for i in range(20)]
+        r = c.run()
+        got = step(ok(self, r), "train")["produces"]
+        self.assertEqual([e["name"] for e in got], [f"m{i}" for i in range(16)])
+        self.assertIn("more than 16", r.err)
+
+    def test_name_longer_than_128_is_dropped(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": "n" * 129, "type": "model"}, {"name": "n" * 128, "type": "model"}]
+        r = c.run()
+        self.assertEqual(step(ok(self, r), "train")["produces"], [{"name": "n" * 128, "type": "model"}])
+        self.assertIn("warning", r.err)
+
+    def test_name_cap_is_in_utf8_bytes(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": "\u00e9" * 65, "type": "model"}, {"name": "\u00e9" * 64, "type": "model"}]
+        r = c.run()
+        self.assertEqual(step(ok(self, r), "train")["produces"], [{"name": "\u00e9" * 64, "type": "model"}])
+        self.assertIn("warning", r.err)
+
+    def test_control_and_bidi_names_are_dropped(self):
+        c = self.case()
+        bad = ["a\nb", "a\x00b", "a\u202eb", "a\u2066b", "a\u200bb", "a\x85b"]
+        c.steps[1]["produces"] = [{"name": n, "type": "model"} for n in bad] + [{"name": "fine", "type": "model"}]
+        r = c.run()
+        self.assertEqual(step(ok(self, r), "train")["produces"], [{"name": "fine", "type": "model"}])
+        self.assertIn("warning", r.err)
+
+    def test_over_size_drops_every_produces_instead_of_refusing(self):
+        import seal_fixtures
+        c = self.case()
+        for s in c.steps:
+            s["produces"] = [{"name": f"{s['name']}-{i}", "type": "model"} for i in range(16)]
+        full = len(json.dumps(ok(self, c.run()), sort_keys=True, separators=(",", ":")).encode())
+        none = len(json.dumps(ok(self, self.case().run()), sort_keys=True, separators=(",", ":")).encode())
+        self.assertGreater(full, none + 500)
+        src = SEAL.read_text().replace("MAX_ANNOTATION_BYTES = 131072", f"MAX_ANNOTATION_BYTES = {(full + none) // 2}")
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "run_form.py").write_text(src)
+        old = seal_fixtures.SEAL
+        seal_fixtures.SEAL = tmp / "run_form.py"
+        self.addCleanup(setattr, seal_fixtures, "SEAL", old)
+        c = self.case()
+        for s in c.steps:
+            s["produces"] = [{"name": f"{s['name']}-{i}", "type": "model"} for i in range(16)]
+        r = c.run()
+        form = ok(self, r)
+        self.assertTrue(all("produces" not in s for s in form["steps"]))
+        self.assertIn("left out of the run form", r.err)
+        self.assertEqual(len(form["steps"]), len(c.steps))
+
+    def test_validates_against_the_json_schema(self):
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("jsonschema is not installed")
+        jsonschema.Draft202012Validator(json.loads(SCHEMA.read_text())).validate(self.sealed())
 
 
 if __name__ == "__main__":
