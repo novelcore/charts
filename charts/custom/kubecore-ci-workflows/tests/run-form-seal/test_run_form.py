@@ -1534,7 +1534,8 @@ class TestLaneRole(Base):
         wft_param = next(p for p in c.load_wft()["spec"]["arguments"]["parameters"] if p["name"] == "train-lane")
         self.assertEqual(wft_param["value"], "auto")
         self.assertLessEqual(set(step(form, "train")), {"name", "kind", "classField", "default", "offered", "refused",
-                                                        "walltimeField", "checkpointField", "promoteFields", "showIf", "produces"})
+                                                        "walltimeField", "checkpointField", "promoteFields", "showIf",
+                                                        "produces"})
         self.assertEqual(r.rc, 0)
 
     def test_lane_follows_the_step_showif(self):
@@ -1612,6 +1613,35 @@ class TestProducesCopied(Base):
         c = self.case()
         c.steps[1]["produces"] = [{"name": "champion", "type": "model", "path": "/x", "extra": 1}]
         self.assertEqual(step(ok(self, c.run()), "train")["produces"], [{"name": "champion", "type": "model"}])
+
+    def test_unknown_type_is_dropped_with_a_warning_and_the_build_seals(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": "x", "type": "metric"}, {"name": "champion", "type": "model"}]
+        r = c.run()
+        self.assertEqual(step(ok(self, r), "train")["produces"], [{"name": "champion", "type": "model"}])
+        self.assertIn("warning", r.err)
+
+    def test_step_whose_outputs_all_drop_has_no_key(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": "x", "type": "metric"}, {"name": "", "type": "model"}]
+        r = c.run()
+        self.assertNotIn("produces", step(ok(self, r), "train"))
+        self.assertIn("warning", r.err)
+
+    def test_at_most_16_outputs_per_step(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": f"m{i}", "type": "model"} for i in range(20)]
+        r = c.run()
+        got = step(ok(self, r), "train")["produces"]
+        self.assertEqual([e["name"] for e in got], [f"m{i}" for i in range(16)])
+        self.assertIn("more than 16", r.err)
+
+    def test_name_longer_than_128_is_dropped(self):
+        c = self.case()
+        c.steps[1]["produces"] = [{"name": "n" * 129, "type": "model"}, {"name": "n" * 128, "type": "model"}]
+        r = c.run()
+        self.assertEqual(step(ok(self, r), "train")["produces"], [{"name": "n" * 128, "type": "model"}])
+        self.assertIn("warning", r.err)
 
     def test_validates_against_the_json_schema(self):
         try:

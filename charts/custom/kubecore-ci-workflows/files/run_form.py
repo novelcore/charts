@@ -82,6 +82,8 @@ FIELD_REQUIRED = ("name", "group", "type", "tier", "platform", "source")
 STEP_KEYS = {"name", "kind", "classField", "default", "offered", "refused", "walltimeField", "checkpointField",
              "promoteFields", "showIf", "produces"}
 PRODUCES_TYPES = ("model", "dataset", "artifact")
+MAX_PRODUCES = 16  # outputs per step the run form carries
+MAX_PRODUCES_NAME = 128
 STEP_REQUIRED = ("name", "kind", "classField", "default", "offered", "refused")
 MACHINE_KEYS = {"name", "tier", "machineType", "accelerator", "allocatable", "description", "kind", "hpc"}
 MACHINE_REQUIRED = ("name", "tier", "machineType", "accelerator", "allocatable", "description", "kind")
@@ -1097,7 +1099,17 @@ def build_form(wft, ctx, form_data, steps, form_yaml, raw_parts, roles, step_of,
         sh = admissible(step_when.get(n), f"step {q(n)}")
         if sh:
             st["showIf"] = sh
-        pr = [{"name": e["name"], "type": e["type"]} for e in s.get("produces", [])]
+        pr = []  # display only: an entry the console cannot draw is dropped with a warning, never a failed build
+        for e in s.get("produces", []):
+            if not (e["name"] and len(e["name"]) <= MAX_PRODUCES_NAME and e["type"] in PRODUCES_TYPES):
+                print(f"run form: warning: step {q(n)} produces {q(e['name'][:MAX_PRODUCES_NAME])} "
+                      f"is not a model, dataset or artifact with a name of 1-{MAX_PRODUCES_NAME} characters; left out",
+                      file=sys.stderr)
+            elif len(pr) >= MAX_PRODUCES:
+                print(f"run form: warning: step {q(n)} produces more than {MAX_PRODUCES} outputs; "
+                      f"{q(e['name'])} left out", file=sys.stderr)
+            else:
+                pr.append({"name": e["name"], "type": e["type"]})
         if pr:  # what the step declares it writes, for the console's planned output cards (PRD 2649 AC-59)
             st["produces"] = pr
         out_steps.append(st)
@@ -1193,9 +1205,8 @@ def check_form(form, params, wft_names):
         if not set(s) <= STEP_KEYS or not all(k in s for k in STEP_REQUIRED) or not s["offered"]:
             raise refuse(f"step {q(s['name'])} breaks the schema")
         if "produces" in s and not (isinstance(s["produces"], list) and s["produces"] and all(
-                isinstance(e, dict) and set(e) == {"name", "type"} and isinstance(e["name"], str) and e["name"]
-                and e["type"] in PRODUCES_TYPES for e in s["produces"])):
-            raise refuse(f"step {q(s['name'])} has produces the schema refuses")
+                isinstance(e, dict) and set(e) == {"name", "type"} for e in s["produces"])):
+            raise refuse(f"step {q(s['name'])} breaks the schema")
         if "showIf" in s and (len(s["showIf"]) > MAX_SHOWIF or has_control(s["showIf"])):
             raise refuse(f"step {q(s['name'])} has a showIf the schema or OSR refuses")
     machine_names = {m["name"] for m in form["machines"]}
