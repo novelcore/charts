@@ -84,6 +84,9 @@ while IFS="$TAB" read -r owner tmpl cname img cpu mem; do
     # The engine release comes from the context; files/engine.py refuses any image that is not
     # registry/path:<pinned tag> (not latest), tested in tests/engine.
     ok "$id: image is the context's pinned engine release (validated by engine.py)"
+  elif [ "$id" = "ml-ci-build/import-check/main" ] && [ "$img" = '{{inputs.parameters.image}}' ]; then
+    # PRD 2649 F-76: the step image this build just pushed, by digest (build-push's output, tests/import-check).
+    ok "$id: image is the step image this build pushed"
   elif pinned "$img"; then ok "$id: image '$img' is pinned"
   else ko "$id: image '$img' is pinned to an exact version"; fi
   if [ -n "$cpu" ] && [ -n "$mem" ]; then ok "$id: requests cpu=$cpu memory=$mem"

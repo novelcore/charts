@@ -276,8 +276,10 @@ spec:
             value: "{{`{{steps.detect-steps.outputs.parameters.engine_image}}`}}"
           - name: engine_profile
             value: "{{`{{steps.detect-steps.outputs.parameters.engine_profile}}`}}"
+    # Each changed step: build and push its image, then import the step's code inside that image
+    # (import-check, PRD 2649 F-76). A failed check fails this group, so patch-images never records the image.
     - - name: build-push
-        template: build-push
+        template: {{ if .Values.importCheck.enabled }}build-and-check{{ else }}build-push{{ end }}
         when: "{{`{{steps.detect-steps.outputs.parameters.has_changes}}`}} == true && {{`{{inputs.parameters.locked}}`}} == true"
         arguments:
           parameters:
@@ -922,6 +924,13 @@ spec:
         value: ""
       - name: engine_profile
         value: ""
+    outputs:
+      parameters:
+      # The image import-check runs ("" = no check): written after the push.
+      - name: check_image
+        valueFrom:
+          path: /workspace/check-image
+          default: ""
     metadata:
       labels:
         app.kubernetes.io/name: "{{`{{workflow.parameters.app_name}}`}}"
@@ -1171,7 +1180,9 @@ spec:
           --context="${BUILD_CONTEXT}" \
           --dockerfile="${DOCKERFILE}" \
           --destination="${VERSIONED_IMAGE}" \
+          {{- if not .Values.importCheck.enabled }}
           --destination="${LATEST_IMAGE}" \
+          {{- end }}
           --build-arg="REGISTRY_URL=${REGISTRY}" \
           --build-arg="VERSION=${IMAGE_TAG}" \
           --insecure \
@@ -1184,9 +1195,31 @@ spec:
           --cleanup \
           --use-new-run \
           --compressed-caching=false \
+          --digest-file=/workspace/image-digest \
           "$@"
 
+        {{- if .Values.importCheck.enabled }}
+        # ${STEP_NAME}-latest is NOT pushed here (PRD 2649 F-76): it moves to this image in patch-images, after
+        # every image of the build passed import-check (block latest-after-check).
+        echo "Pushed ${STEP_NAME}: ${VERSIONED_IMAGE}"
+        {{- else }}
         echo "Pushed ${STEP_NAME}: ${VERSIONED_IMAGE} + ${LATEST_IMAGE}"
+        {{- end }}
+
+        # The image import-check runs (PRD 2649 F-76): this build's image by its digest, from the registry runs pull
+        # from (registry_url, as patch-images records it); the versioned tag when kaniko wrote no digest.
+        # compose-and-validate gets none: its chart-owned Dockerfile already imports what it needs at build time.
+        RUN_REGISTRY="{{`{{workflow.parameters.registry_url}}`}}"
+        if [ -z "$RUN_REGISTRY" ]; then RUN_REGISTRY="{{ .Values.registry.externalUrl }}"; fi
+        if [ -z "$RUN_REGISTRY" ]; then RUN_REGISTRY="${REGISTRY}"; fi
+        DIGEST=$(cat /workspace/image-digest 2>/dev/null || true)
+        if [ "$STEP_NAME" = "compose-and-validate" ]; then
+          printf '' > /workspace/check-image
+        elif [ -n "$DIGEST" ]; then
+          printf '%s' "${RUN_REGISTRY}/${IMAGE_REPO}@${DIGEST}" > /workspace/check-image
+        else
+          printf '%s' "${RUN_REGISTRY}/${IMAGE_REPO}:${STEP_NAME}-${IMAGE_TAG}" > /workspace/check-image
+        fi
       {{- with .Values.kaniko.resources }}
       resources:
         {{- toYaml . | nindent 8 }}
@@ -1198,6 +1231,113 @@ spec:
         mountPath: /kaniko/.docker
       # No registry-auth mount: the Dockerfile's RUN steps execute in this container, and the
       # registry password is only needed by the docker-config init container above.
+
+{{- if .Values.importCheck.enabled }}
+  # build-and-check (PRD 2649 F-76): one changed step of the build matrix. build-push builds and pushes the image;
+  # import-check then runs THAT image and imports the step's code in it. Lint, the render and the build never ran
+  # a step image: an image that lacked a package its code imports was recorded, and the step failed in the run,
+  # after the steps before it had run (a run on HPC lost 9 minutes to `No module named 'pandas'`).
+  - name: build-and-check
+    inputs:
+      parameters:
+      - name: step_name
+      - name: step_path
+      - name: image_tag
+      - name: new_version
+      - name: kaos_lib_package
+        value: ""
+      - name: engine_image
+        value: ""
+      - name: engine_version
+        value: ""
+      - name: engine_profile
+        value: ""
+    steps:
+    - - name: build-push
+        template: build-push
+        arguments:
+          parameters:
+          - name: step_name
+            value: "{{`{{inputs.parameters.step_name}}`}}"
+          - name: step_path
+            value: "{{`{{inputs.parameters.step_path}}`}}"
+          - name: image_tag
+            value: "{{`{{inputs.parameters.image_tag}}`}}"
+          - name: new_version
+            value: "{{`{{inputs.parameters.new_version}}`}}"
+          - name: kaos_lib_package
+            value: "{{`{{inputs.parameters.kaos_lib_package}}`}}"
+          - name: engine_image
+            value: "{{`{{inputs.parameters.engine_image}}`}}"
+          - name: engine_version
+            value: "{{`{{inputs.parameters.engine_version}}`}}"
+          - name: engine_profile
+            value: "{{`{{inputs.parameters.engine_profile}}`}}"
+    - - name: import-check
+        template: import-check
+        # quoted: the image reference is text with / : @ in it, which the condition parser cannot read bare
+        when: '"{{`{{steps.build-push.outputs.parameters.check_image}}`}}" != ""'
+        arguments:
+          parameters:
+          - name: step_name
+            value: "{{`{{inputs.parameters.step_name}}`}}"
+          - name: step_path
+            value: "{{`{{inputs.parameters.step_path}}`}}"
+          - name: image
+            value: "{{`{{steps.build-push.outputs.parameters.check_image}}`}}"
+
+  # import-check (PRD 2649 F-76): the step image just pushed, by digest, started with its own python in its own
+  # working folder, as a run starts it (`python -m app.entry`). files/import_check.py imports app.entry and looks
+  # up main() without calling it; a module the image lacks fails the step with one line, kept as the container's
+  # last message so the build's failed step shows it. It is the image that runs on the cluster and, converted, on
+  # HPC: one check covers both, and every item of a matrix step.
+  # The image holds the developer's code: no service-account token (the executor has the locked-down
+  # hera-render-exec), no secret, no volume; Python's sockets refuse to connect during the import.
+  # The image is the one this build pushed (build-push's digest output), never a parameter of the submitter:
+  # tests/tooling-images allow-lists exactly that one templated image.
+  - name: import-check
+{{ include "kubecore-ci-workflows.preemptionRetry" . | indent 4 }}
+    # The pull is inside this deadline: an image the node cannot pull fails the check instead of waiting.
+    activeDeadlineSeconds: {{ int .Values.importCheck.deadlineSeconds }}
+    inputs:
+      parameters:
+      - name: step_name
+      - name: step_path
+      - name: image
+    automountServiceAccountToken: false
+    executor:
+      serviceAccountName: hera-render-exec
+    metadata:
+      labels:
+        app.kubernetes.io/name: "{{`{{workflow.parameters.app_name}}`}}"
+        platform.kubecore.io/ci-pod: import-check
+    nodeSelector:
+      platform.kubecore.io/nodegroup-type: "{{`{{workflow.parameters.node_class}}`}}"
+      platform.kubecore.io/project: "{{`{{workflow.parameters.project_name}}`}}"
+    container:
+      image: "{{`{{inputs.parameters.image}}`}}"
+      command: [python, -c]
+      args:
+      - |
+{{ .Files.Get "files/import_check.py" | indent 8 }}
+      env:
+      - name: KAOS_CHECK_STEP
+        value: "{{`{{inputs.parameters.step_name}}`}}"
+      - name: KAOS_CHECK_PATH
+        value: "{{`{{inputs.parameters.step_path}}`}}"
+      - name: KAOS_CHECK_TIMEOUT
+        value: {{ .Values.importCheck.timeoutSeconds | quote }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.importCheck.resources }}
+      resources:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
 
   # ── Render path (credential-split) ─────────────────────────────────────
   # Two steps sharing the workspace PVC. The trust boundary: `hera-render` runs
@@ -1920,6 +2060,33 @@ spec:
           echo "WARN digest-pin: no registry auth — skipped; the record keeps tags, so a run of this app cannot start from a later step until a build pins them"
         fi
         # =====================================================================
+{{- if .Values.importCheck.enabled }}
+
+        # ============ latest-after-check (PRD 2649 F-76) ============
+        # build-push pushes only the versioned tag; {step}-latest moves here, after every image of this build
+        # passed import-check (a failed check fails the build group, so this step never runs). Nothing tags an
+        # unchecked image as latest: digest-pin above falls back to {step}-latest for a pruned tag, and a step
+        # never built yet is seeded as :{step}-latest. The move copies the manifest bytes (same digest) from
+        # {step}-<tag> to {step}-latest through the registry API, with the auth digest-pin uses. A move that
+        # fails is a WARN: {step}-latest stays on the previous (checked) image; the build does not fail.
+        if [ -n "${RU}" ] && [ -n "${BUILD_REGISTRY}" ]; then
+          for LSTEP in $(yq -p=json -o=yaml '.[].name' "${CHANGED_JSON:-/tmp/changed.json}" | tr -d '"'); do
+            if curl -sf -u "${RU}:${RP}" -H "${ACCEPT}" -H "${ACCEPT2}" -H "${ACCEPT3}" -H "${ACCEPT4}" \
+                 -D /tmp/latest.h -o /tmp/latest.m "${MANIFESTS}/${LSTEP}-${IMAGE_TAG}" \
+               && LCT=$(grep -i '^content-type:' /tmp/latest.h | tr -d '\r' | awk '{print $2}' | tail -1) \
+               && [ -n "${LCT}" ] \
+               && curl -sf -X PUT -u "${RU}:${RP}" -H "Content-Type: ${LCT}" --data-binary @/tmp/latest.m \
+                 "${MANIFESTS}/${LSTEP}-latest" >/dev/null; then
+              echo "latest-after-check: ${LSTEP}-latest -> ${LSTEP}-${IMAGE_TAG}"
+            else
+              echo "WARN latest-after-check: ${LSTEP}-latest not moved; it stays on the previous image"
+            fi
+          done
+        else
+          echo "WARN latest-after-check: no registry auth; the steps' -latest tags stay on the previous images"
+        fi
+        # =====================================================================
+{{- end }}
 
         # last-built-sha: the commit this build was for. The per-app CI
         # reconciler CronWorkflow (ml-ci-reconcile) compares it against the
@@ -2211,7 +2378,9 @@ spec:
         : > /tmp/why.md
         jq -r '.items[] | select(((.status.containerStatuses // []) | map(select(.name=="main")) | .[0].state.terminated.exitCode // 0) != 0) | .metadata.name + " " + (.metadata.annotations["workflows.argoproj.io/node-name"] // .metadata.name)' /tmp/pods.json | while read -r POD NODE; do
           STEP=$(echo "$NODE" | awk -F. '{print $NF}' | sed 's/(.*//')
-          MSG=$(jq -r --arg n "$STEP" --arg p "$POD" '.[]? | select(.displayName==$n or .podName==$p) | .message' /tmp/failures.json 2>/dev/null | head -1)
+          # The pod's own node first: a retried step (import-check, hera-render) also lists its retry node under the
+          # step's name, whose message is only "retryStrategy.expression evaluated to false".
+          MSG=$(jq -r --arg n "$STEP" --arg p "$POD" '([.[]? | select(.podName==$p)] + [.[]? | select(.displayName==$n)]) | map(.message // "" | select(. != "")) | .[0] // ""' /tmp/failures.json 2>/dev/null | head -1)
           # Log excerpt: ANSI-stripped, executor chatter removed; the lines
           # that carry an error first (build tools bury the reason under
           # hundreds of INFO lines), then the tail.
