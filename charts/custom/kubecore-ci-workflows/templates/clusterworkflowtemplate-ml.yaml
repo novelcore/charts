@@ -605,6 +605,28 @@ spec:
           fi
         fi
 
+        # NEWER-TIP (PRD 2649 AC-09, F-16): a PUSH build of a commit that already has a NEWER
+        # commit on its branch does nothing. Every push to a build branch starts its own build, so
+        # the newer commit's build covers this one (it diffs from last-built-sha). A new ML app
+        # gets two seed commits seconds apart (template, then the dataset config); each started a
+        # build, the first one built the images, the second waited for its lock and ran again, and
+        # Run stayed off until both ended. Judged only on proof: the branch tip the clone fetched
+        # is in this clone and HEAD is its strict ancestor. A reconcile never skips (backstop), and
+        # an unknown tip, a rewritten branch or a shallow clone that cannot tell builds as before.
+        # NEWER-TIP begin (the block between these two markers is executed by tests/superseded-build)
+        NEWER_TIP=""
+        if [ "$SUPERSEDED" != "true" ] && [ "{{`{{workflow.parameters.event_type}}`}}" = "push" ]; then
+          TIP_BRANCH=$(printf '%s' "{{`{{workflow.parameters.branch}}`}}" | sed 's|^refs/heads/||')
+          TIP=$(git rev-parse --verify -q "refs/remotes/origin/${TIP_BRANCH}^{commit}" 2>/dev/null || true)
+          if [ -n "$TIP" ] && [ "$TIP" != "$(git rev-parse HEAD)" ] \
+             && git merge-base --is-ancestor HEAD "$TIP" 2>/dev/null; then
+            SUPERSEDED=true
+            NEWER_TIP="$TIP"
+            echo "SUPERSEDED: $(git rev-parse HEAD) is an ancestor of the branch tip ${TIP}, whose own build covers it: nothing is built, rendered, recorded or tagged for it"
+          fi
+        fi
+        # NEWER-TIP end
+
         # Build the (step_name, step_path) list: every directory under steps/ that
         # has a Dockerfile is a step; the DIRECTORY NAME is the step name (D14: step
         # name ↔ directory ↔ image ConfigMap key). Hyphens in step names map to
@@ -776,7 +798,11 @@ spec:
           printf "false" > /tmp/has_changes
           printf "false" > /tmp/wft_changed
           printf '' > /tmp/engine_compose
-          printf 'Not built: a newer commit of this branch (%s) is already built' "$(printf '%s' "$LAST_BUILT" | cut -c1-8)" > /tmp/status_description
+          if [ -n "${NEWER_TIP:-}" ]; then
+            printf 'Not built: a newer commit of this branch (%s) is being built' "$(printf '%s' "$NEWER_TIP" | cut -c1-8)" > /tmp/status_description
+          else
+            printf 'Not built: a newer commit of this branch (%s) is already built' "$(printf '%s' "$LAST_BUILT" | cut -c1-8)" > /tmp/status_description
+          fi
         fi
         echo "has_changes=$(cat /tmp/has_changes)"
         echo "changed_steps=$(cat /tmp/changed_steps.json)"

@@ -84,6 +84,37 @@ expect_eq "$SUP" "false" "the built commit is not in the clone: unknown is never
 decide "$C2" "\$(touch ${BASE_TMP}/PWNED); touch ${BASE_TMP}/PWNED" push
 expect_eq "$SUP|$([ -e "${BASE_TMP}/PWNED" ] && echo pwned || echo clean)" "false|clean" "a malformed recorded commit is data, never run, and never a reason to skip"
 
+# ── a newer commit on the branch (F-16: the two seed commits of a new app) ───
+TIPBLK="${BASE_TMP}/tip-block.sh"
+printf '%s\n' "$DS" | sed -n '/NEWER-TIP begin/,/NEWER-TIP end/p' > "$TIPBLK"
+expect_eq "$([ "$(wc -l < "$TIPBLK")" -gt 8 ] && echo yes)" "yes" "detect-steps carries the newer-tip block"
+# tip HEAD EVENT [BRANCH_PARAM]: origin/dev is at TIP; runs the block on HEAD; sets TS (superseded) and NT.
+tip() {
+  git -C "$REPO" checkout -q --detach "$2"
+  git -C "$REPO" update-ref refs/remotes/origin/dev "$1"
+  sed -e "s/{{workflow.parameters.event_type}}/$3/g" -e "s#{{workflow.parameters.branch}}#${4:-refs/heads/dev}#g" "$TIPBLK" > "${BASE_TMP}/tip-run.sh"
+  TOUT=$( cd "$REPO" && sh -c 'set -eu; SUPERSEDED=false; . "$1"; printf "\nTS=%s\nNT=%s\n" "$SUPERSEDED" "$NEWER_TIP"' sh "${BASE_TMP}/tip-run.sh" 2>&1 )
+  TS=$(printf '%s\n' "$TOUT" | sed -n 's/^TS=//p')
+  NT=$(printf '%s\n' "$TOUT" | sed -n 's/^NT=//p')
+}
+tip "$C3" "$C2" push
+expect_eq "$TS|$NT" "true|$C3" "a push build of a commit with a newer one on the branch: superseded (the newer one builds it)"
+expect_eq "$(printf '%s' "$TOUT" | grep -c "SUPERSEDED: ${C2} is an ancestor of the branch tip ${C3}")" "1" "...and the log says which commit and why"
+tip "$C3" "$C1" push refs/heads/dev
+expect_eq "$TS" "true" "two commits behind the tip: superseded"
+tip "$C3" "$C3" push
+expect_eq "$TS|$NT" "false|" "the commit IS the tip: built"
+tip "$C3" "$C2" reconcile
+expect_eq "$TS" "false" "a reconcile is never superseded by the tip: it is the backstop"
+tip "$OTHER" "$C2" push
+expect_eq "$TS" "false" "the tip is on another line of history (rewritten branch): built"
+tip "$C3" "$C2" push refs/heads/other-branch
+expect_eq "$TS" "false" "no tip known for the branch of this run: built"
+git -C "$REPO" update-ref -d refs/remotes/origin/dev
+sed -e "s/{{workflow.parameters.event_type}}/push/g" -e "s#{{workflow.parameters.branch}}#refs/heads/dev#g" "$TIPBLK" > "${BASE_TMP}/tip-run.sh"
+git -C "$REPO" checkout -q --detach "$C2"
+TOUT=$( cd "$REPO" && sh -c 'set -eu; SUPERSEDED=false; . "$1"; printf "TS=%s" "$SUPERSEDED"' sh "${BASE_TMP}/tip-run.sh" 2>&1 )
+expect_eq "$TOUT" "TS=false" "no remote ref at all: built, and the block does not fail"
 # ── what a superseded run writes and what it skips ───────────────────────────
 TAIL="${BASE_TMP}/tail.sh"
 printf '%s\n' "$DS" | sed -n '/printf .%s. "\$SUPERSEDED" > \/tmp\/superseded/,/^fi$/p' > "$TAIL"
@@ -99,6 +130,11 @@ write_case true
 expect_eq "$(cat "$W/superseded")|$(cat "$W/changed_steps.json")|$(cat "$W/has_changes")|$(cat "$W/wft_changed")|$(cat "$W/engine_compose")" "true|[]|false|false|" \
   "superseded: no step to build, no render, no compose image"
 expect_eq "$(cat "$W/status_description")" "Not built: a newer commit of this branch ($(printf '%s' "$C3" | cut -c1-8)) is already built" "superseded: the commit status says why nothing was built"
+write_case true
+NEWER_TIP=$C3
+sed "s#/tmp/#$W/#g" "$TAIL" > "${BASE_TMP}/tail-run.sh"
+NEWER_TIP=$C3 SUPERSEDED=true LAST_BUILT="" sh "${BASE_TMP}/tail-run.sh"
+expect_eq "$(cat "$W/status_description")" "Not built: a newer commit of this branch ($(printf '%s' "$C3" | cut -c1-8)) is being built" "superseded by the branch tip: the status says the newer commit is being built"
 write_case false
 expect_eq "$(cat "$W/superseded")|$(cat "$W/changed_steps.json")|$(cat "$W/has_changes")|$(cat "$W/wft_changed")|$(cat "$W/engine_compose")|$([ -e "$W/status_description" ] && echo set || echo unset)" \
   'false|[{"name":"a"}]|true|true|v1|unset' "not superseded: every output is left as decided"
