@@ -411,7 +411,7 @@ spec:
         valueFrom:
           path: /tmp/wft_changed
       # SUPERSEDED (see the block of that name below): "true" when a NEWER commit of the branch is
-      # already built. The run then builds, renders, records and tags nothing. status_description is
+      # already built, or is on the branch and builds its changes. The run then builds, renders, records and tags nothing. status_description is
       # what the final commit status says.
       - name: superseded
         valueFrom:
@@ -528,6 +528,10 @@ spec:
         # there only after a successful build+push.
         UNBUILT_STEPS=""
         SUPERSEDED=false
+        # LB_BASE: does a build of the branch tip have a good diff base? usable = last-built-sha is an
+        # ancestor of HEAD; none = no last-built-sha yet (first build: every step is unbuilt); unusable =
+        # the HEAD~1 fallback; empty = the gitops record was not read in this run.
+        LB_BASE=""
         GITOPS_REPO="{{`{{workflow.parameters.gitops_repository}}`}}"
         GITOPS_BRANCH="{{`{{workflow.parameters.gitops_branch}}`}}"
         APP_NAME="{{`{{workflow.parameters.app_name}}`}}"
@@ -555,6 +559,7 @@ spec:
               if [ -n "$LAST_BUILT" ] && git cat-file -e "${LAST_BUILT}^{commit}" 2>/dev/null \
                  && git merge-base --is-ancestor "$LAST_BUILT" HEAD 2>/dev/null \
                  && [ "$LAST_BUILT" != "$(git rev-parse HEAD)" ]; then
+                LB_BASE=usable
                 CHANGED_FILES=$(git diff --name-only "$LAST_BUILT" HEAD)
                 echo "Changed files vs last-built-sha ${LAST_BUILT} (supersedes the HEAD~1 diff above):"
                 echo "$CHANGED_FILES"
@@ -592,6 +597,7 @@ spec:
                 SUPERSEDED=true
                 echo "SUPERSEDED: $(git rev-parse HEAD) is an ancestor of last-built-sha ${LAST_BUILT}, which is already built: nothing is built, rendered, recorded or tagged for it"
               else
+                if [ -z "$LAST_BUILT" ]; then LB_BASE=none; else LB_BASE=unusable; fi
                 echo "diff base stays HEAD~1 (last-built-sha ${LAST_BUILT:-unset} unusable in this clone)"
               fi
               # LAST-BUILT end
@@ -599,6 +605,7 @@ spec:
               echo "pipeline-images.yaml not found — treating all steps as unbuilt (first build)"
               IMAGES_PATH=""
               UNBUILT_STEPS="__ALL__"
+              LB_BASE=none
             fi
           else
             echo "WARN: could not clone gitops repo; skipping registry-aware check"
@@ -611,11 +618,15 @@ spec:
         # gets two seed commits seconds apart (template, then the dataset config); each started a
         # build, the first one built the images, the second waited for its lock and ran again, and
         # Run stayed off until both ended. Judged only on proof: the branch tip the clone fetched
-        # is in this clone and HEAD is its strict ancestor. A reconcile never skips (backstop), and
+        # is in this clone and HEAD is its strict ancestor, AND this run read a usable last-built-sha (or none
+        # exists yet: every step is unbuilt), so the tip's build diffs from it and builds this commit's
+        # changes. With the HEAD~1 fallback or an unread gitops record the tip's build could miss them: build.
+        # A reconcile never skips (backstop), and
         # an unknown tip, a rewritten branch or a shallow clone that cannot tell builds as before.
         # NEWER-TIP begin (the block between these two markers is executed by tests/superseded-build)
         NEWER_TIP=""
-        if [ "$SUPERSEDED" != "true" ] && [ "{{`{{workflow.parameters.event_type}}`}}" = "push" ]; then
+        if [ "$SUPERSEDED" != "true" ] && [ "{{`{{workflow.parameters.event_type}}`}}" = "push" ] \
+           && { [ "$LB_BASE" = usable ] || [ "$LB_BASE" = none ]; }; then
           TIP_BRANCH=$(printf '%s' "{{`{{workflow.parameters.branch}}`}}" | sed 's|^refs/heads/||')
           TIP=$(git rev-parse --verify -q "refs/remotes/origin/${TIP_BRANCH}^{commit}" 2>/dev/null || true)
           if [ -n "$TIP" ] && [ "$TIP" != "$(git rev-parse HEAD)" ] \

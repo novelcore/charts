@@ -51,12 +51,14 @@ decide() {
   OUT=$( cd "$REPO" && IMAGES_PATH="${BASE_TMP}/images.yaml" WFT_SRC_RE='^pipeline\.py$' sh -c '
     set -eu
     SUPERSEDED=false
+    LB_BASE=""
     CHANGED_FILES="untouched"
     . "$1"
-    printf "\nSUP=%s\nCH=%s\n" "$SUPERSEDED" "$(printf "%s" "$CHANGED_FILES" | tr "\n" ",")"
+    printf "\nSUP=%s\nCH=%s\nLB=%s\n" "$SUPERSEDED" "$(printf "%s" "$CHANGED_FILES" | tr "\n" ",")" "$LB_BASE"
   ' sh "${BASE_TMP}/run.sh" 2>&1 )
   SUP=$(printf '%s\n' "$OUT" | sed -n 's/^SUP=//p')
   CH=$(printf '%s\n' "$OUT" | sed -n 's/^CH=//p')
+  LB=$(printf '%s\n' "$OUT" | sed -n 's/^LB=//p')
 }
 
 decide "$C2" "$C3" push
@@ -88,12 +90,12 @@ expect_eq "$SUP|$([ -e "${BASE_TMP}/PWNED" ] && echo pwned || echo clean)" "fals
 TIPBLK="${BASE_TMP}/tip-block.sh"
 printf '%s\n' "$DS" | sed -n '/NEWER-TIP begin/,/NEWER-TIP end/p' > "$TIPBLK"
 expect_eq "$([ "$(wc -l < "$TIPBLK")" -gt 8 ] && echo yes)" "yes" "detect-steps carries the newer-tip block"
-# tip HEAD EVENT [BRANCH_PARAM]: origin/dev is at TIP; runs the block on HEAD; sets TS (superseded) and NT.
+# tip TIP HEAD EVENT [BRANCH_PARAM] [LB_BASE, default usable]: origin/dev is at TIP; runs the block on HEAD; sets TS (superseded) and NT.
 tip() {
   git -C "$REPO" checkout -q --detach "$2"
   git -C "$REPO" update-ref refs/remotes/origin/dev "$1"
   sed -e "s/{{workflow.parameters.event_type}}/$3/g" -e "s#{{workflow.parameters.branch}}#${4:-refs/heads/dev}#g" "$TIPBLK" > "${BASE_TMP}/tip-run.sh"
-  TOUT=$( cd "$REPO" && sh -c 'set -eu; SUPERSEDED=false; . "$1"; printf "\nTS=%s\nNT=%s\n" "$SUPERSEDED" "$NEWER_TIP"' sh "${BASE_TMP}/tip-run.sh" 2>&1 )
+  TOUT=$( cd "$REPO" && sh -c 'set -eu; SUPERSEDED=false; LB_BASE="$2"; . "$1"; printf "\nTS=%s\nNT=%s\n" "$SUPERSEDED" "$NEWER_TIP"' sh "${BASE_TMP}/tip-run.sh" "${5-usable}" 2>&1 )
   TS=$(printf '%s\n' "$TOUT" | sed -n 's/^TS=//p')
   NT=$(printf '%s\n' "$TOUT" | sed -n 's/^NT=//p')
 }
@@ -110,11 +112,40 @@ tip "$OTHER" "$C2" push
 expect_eq "$TS" "false" "the tip is on another line of history (rewritten branch): built"
 tip "$C3" "$C2" push refs/heads/other-branch
 expect_eq "$TS" "false" "no tip known for the branch of this run: built"
+tip "$C3" "$C2" push refs/heads/dev none
+expect_eq "$TS" "true" "first build (no last-built-sha): the tip builds every step, so skip"
+tip "$C3" "$C2" push refs/heads/dev unusable
+expect_eq "$TS|$NT" "false|" "last-built-sha unusable (HEAD~1 fallback): the tip would miss this commit's changes, build"
+tip "$C3" "$C2" push refs/heads/dev ""
+expect_eq "$TS" "false" "gitops record not read in this run: build"
+tip "$C3" "$C2" pull_request
+expect_eq "$TS" "false" "another event type is never skipped"
+# a real shallow clone: the tip is fetched as origin/dev, and ancestry beyond the window is unknown
+SRC="${BASE_TMP}/src"; git init -q -b dev "$SRC"
+sg() { git -C "$SRC" -c user.name=t -c user.email=t@t "$@"; }
+for i in 1 2 3 4 5; do echo $i > "$SRC/f"; sg add -A; sg commit -qm "s$i"; done
+S2=$(sg rev-parse HEAD~3); S5=$(sg rev-parse HEAD)
+SH="${BASE_TMP}/shallow"; git clone -q --depth=2 --branch dev "file://$SRC" "$SH"
+git -C "$SH" fetch -q --depth=2 origin "$S2" 2>/dev/null || true
+git -C "$SH" checkout -q "$S2" 2>/dev/null || git -C "$SH" checkout -q --detach "$S2"
+sed -e "s/{{workflow.parameters.event_type}}/push/g" -e "s#{{workflow.parameters.branch}}#refs/heads/dev#g" "$TIPBLK" > "${BASE_TMP}/tip-run.sh"
+TOUT=$( cd "$SH" && sh -c 'set -eu; SUPERSEDED=false; LB_BASE=usable; . "$1"; printf "TS=%s NT=%s" "$SUPERSEDED" "$NEWER_TIP"' sh "${BASE_TMP}/tip-run.sh" 2>&1 )
+expect_eq "$(git -C "$SH" rev-parse -q --verify refs/remotes/origin/dev)" "$S5" "a real clone leaves refs/remotes/origin/<branch> at the tip"
+case "$TOUT" in "TS=true NT=${S5}") r=superseded ;; "TS=false NT=") r=built ;; *) r="$TOUT" ;; esac
+echo "  (shallow clone, commit 3 behind the tip: $r)"
+expect_eq "$([ "$r" = superseded ] || [ "$r" = built ] && echo ok)" "ok" "a shallow clone gives a clean answer (skip on proof, else build), never an error"
 git -C "$REPO" update-ref -d refs/remotes/origin/dev
 sed -e "s/{{workflow.parameters.event_type}}/push/g" -e "s#{{workflow.parameters.branch}}#refs/heads/dev#g" "$TIPBLK" > "${BASE_TMP}/tip-run.sh"
 git -C "$REPO" checkout -q --detach "$C2"
-TOUT=$( cd "$REPO" && sh -c 'set -eu; SUPERSEDED=false; . "$1"; printf "TS=%s" "$SUPERSEDED"' sh "${BASE_TMP}/tip-run.sh" 2>&1 )
+TOUT=$( cd "$REPO" && sh -c 'set -eu; SUPERSEDED=false; LB_BASE=usable; . "$1"; printf "TS=%s" "$SUPERSEDED"' sh "${BASE_TMP}/tip-run.sh" 2>&1 )
 expect_eq "$TOUT" "TS=false" "no remote ref at all: built, and the block does not fail"
+# LB_BASE: does the tip's build have a good diff base? usable | none | (empty = no proof)
+decide "$C3" "$C2" push;  expect_eq "$LB" "usable" "last-built-sha is an ancestor of HEAD: the diff base is usable"
+decide "$C2" "" push;     expect_eq "$LB" "none" "no last-built-sha yet (first build): every step is unbuilt, none"
+decide "$C2" "$OTHER" push; expect_eq "$LB" "unusable" "last-built-sha on another line of history: HEAD~1 fallback, unusable"
+decide "$C2" "0123456789012345678901234567890123456789" push; expect_eq "$LB" "unusable" "last-built-sha not in the clone: HEAD~1 fallback, unusable"
+decide "$C2" "$C3" push;  expect_eq "$LB" "" "superseded by last-built-sha: no base claimed"
+
 # ── what a superseded run writes and what it skips ───────────────────────────
 TAIL="${BASE_TMP}/tail.sh"
 printf '%s\n' "$DS" | sed -n '/printf .%s. "\$SUPERSEDED" > \/tmp\/superseded/,/^fi$/p' > "$TAIL"
