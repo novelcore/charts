@@ -79,22 +79,22 @@ def test_missing_package_deep_in_a_library_names_the_line_of_the_step(tmp_path):
     assert "app/entry.py line 2: import mlflow_like.sklearn" in r.stdout
 
 
-def test_known_module_names_its_package(tmp_path):
+def test_unknown_module_is_named_in_full(tmp_path):
     make_app(tmp_path, "import sklearn_missing_alias_test\n")
     r = check(tmp_path)
     assert r.returncode == 1
-    # an unknown module is its own package name
+    # an unknown top-level module is its own package name
     assert "Add sklearn_missing_alias_test to" in r.stdout
 
 
 def test_pip_name_of_a_known_module(tmp_path):
-    # the module `yaml` is the package PyYAML: the hint names what to add, not the module
-    make_app(tmp_path, "import yaml\n")
-    env_has_yaml = subprocess.run([sys.executable, "-c", "import yaml"], stderr=subprocess.DEVNULL).returncode == 0
-    if env_has_yaml:
-        pytest.skip("this interpreter has PyYAML: the case needs an image without it")
+    # the module `yaml` is the package PyYAML: the hint names what to add, not the module. A stub `yaml` that
+    # raises the error the image would give stands in for an image without PyYAML.
+    make_app(tmp_path, "import fake_yaml_user\n", extra={
+        "fake_yaml_user.py": "raise ModuleNotFoundError(\"No module named 'yaml'\", name='yaml')\n"})
     r = check(tmp_path)
-    assert "Add PyYAML to" in r.stdout
+    assert r.returncode == 1, r.stdout
+    assert "Add PyYAML to the dependencies of steps/register" in r.stdout
 
 
 def test_syntax_error_fails(tmp_path):
@@ -113,11 +113,12 @@ def test_no_app_entry_fails(tmp_path):
     assert "app/entry.py" in r.stdout
 
 
-def test_cannot_import_name_fails(tmp_path):
-    # a library of another version than the code expects
+def test_cannot_import_name_only_warns(tmp_path):
+    # not a missing package: it can depend on how the module is started, or on the machine (review I-1)
     make_app(tmp_path, "from json import no_such_name_xyz\n")
     r = check(tmp_path)
-    assert r.returncode == 1, r.stdout
+    assert r.returncode == 0, r.stdout
+    assert "warning" in r.stdout.lower()
     assert "cannot import name 'no_such_name_xyz'" in r.stdout
 
 
@@ -216,3 +217,94 @@ def test_argv_is_the_modules_own(tmp_path):
     r = check(tmp_path)
     assert r.returncode == 0, r.stdout
     assert "warning" not in r.stdout.lower()
+
+
+# --- round 2 (review of charts#268) ---------------------------------------------------------------------------
+
+
+def test_circular_import_through_the_entry_passes_like_python_m(tmp_path):
+    # I-1: `python -m app.entry` runs this fine (the entry is __main__, app.entry is imported once more by helpers).
+    make_app(tmp_path, """
+        import app.helpers
+        VERSION = "1"
+
+        def main():
+            pass
+    """, extra={"app/helpers.py": "from app.entry import VERSION\n"})
+    real = subprocess.run([sys.executable, "-c", "import runpy; runpy.run_module('app.entry', run_name='x')"],
+                          cwd=str(tmp_path), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert real.returncode == 0, real.stdout
+    r = check(tmp_path)
+    assert r.returncode == 0, r.stdout
+    assert "app.entry imports, entry main found" in r.stdout
+
+
+def test_missing_shared_library_only_warns(tmp_path):
+    # I-1: a library the machine provides (host MPI, a GPU runtime part) is not the build's to judge
+    make_app(tmp_path, "raise ImportError('libmpi.so.40: cannot open shared object file: No such file or directory')\n")
+    r = check(tmp_path)
+    assert r.returncode == 0, r.stdout
+    assert "libmpi.so.40" in r.stdout and "warning" in r.stdout.lower()
+
+
+def test_fail_verdict_survives_output_without_newline(tmp_path):
+    # I-2: a progress line with no newline before the failing import
+    make_app(tmp_path, "import sys\nsys.stdout.write('loading')\nimport pandas_not_in_this_image_xyz\n")
+    r = check(tmp_path)
+    assert r.returncode == 1, r.stdout
+    assert "No module named 'pandas_not_in_this_image_xyz'" in r.stdout
+
+
+def test_fail_verdict_survives_a_thread_that_keeps_running(tmp_path):
+    # I-2: a non-daemon thread started at import keeps the process alive after the error
+    make_app(tmp_path, """
+        import threading, time
+        threading.Thread(target=time.sleep, args=(30,)).start()
+        import pandas_not_in_this_image_xyz
+    """)
+    r = check(tmp_path, timeout="10")
+    assert r.returncode == 1, r.stdout
+    assert "No module named 'pandas_not_in_this_image_xyz'" in r.stdout
+
+
+def test_ok_verdict_with_a_thread_that_keeps_running(tmp_path):
+    make_app(tmp_path, """
+        import threading, time
+        threading.Thread(target=time.sleep, args=(30,)).start()
+
+        def main():
+            pass
+    """)
+    r = check(tmp_path, timeout="10")
+    assert r.returncode == 0, r.stdout
+    assert "entry main found" in r.stdout
+
+
+def test_missing_module_of_the_steps_own_code_points_at_the_copy(tmp_path):
+    # I-3: never "Add app to the dependencies" (pip install app is an unrelated package)
+    make_app(tmp_path, "from app.utils import x\n")
+    r = check(tmp_path)
+    assert r.returncode == 1, r.stdout
+    assert "No module named 'app.utils'" in r.stdout
+    assert "Add app " not in r.stdout
+    assert "is not in the image" in r.stdout
+    assert "steps/register/Dockerfile" in r.stdout
+
+
+def test_missing_dotted_module_names_it_in_full(tmp_path):
+    # I-3: `google.cloud.storage` is not the package `google`
+    make_app(tmp_path, "import nsfake_xyz.cloud.storage\n")
+    r = check(tmp_path)
+    assert r.returncode == 1, r.stdout
+    assert "Add the package that provides nsfake_xyz.cloud.storage to the dependencies of steps/register" in r.stdout
+    assert "Add nsfake_xyz to" not in r.stdout
+
+
+def test_main_under_the_main_guard_and_lazy_imports_are_not_checked(tmp_path):
+    # by design: only what the module imports when it loads
+    make_app(tmp_path, """
+        def main():
+            import pandas_not_in_this_image_xyz
+    """)
+    r = check(tmp_path)
+    assert r.returncode == 0, r.stdout

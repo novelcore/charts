@@ -342,13 +342,19 @@ renderPods:
 # Import check of each step image (PRD 2649 F-76). After build-push builds and pushes a step image, ml-ci-build
 # starts a pod of THAT image (by its digest, from the registry runs pull from) and imports the step's code in it:
 # `app.entry`, then looks up its entry function `main`, never calling it (files/import_check.py). A module the
-# image lacks fails the build before the image is recorded for any run, with one line naming the step, the module
-# and the missing package. The pod has no token, no secret and no service-account token; Python's sockets refuse to
-# connect while the module is imported. Off: images are recorded unchecked, as before 0.17.26.
+# image lacks fails the build before the image is recorded or tagged {step}-latest, with one line naming the step,
+# the module and the missing package. The pod mounts no service-account token and no secret; Python's sockets refuse
+# to connect while the module is imported (a subprocess or C library still can, and on GKE the pod's Workload
+# Identity is reachable, as for kaniko). Only top-level imports are checked. Off: images are recorded unchecked and
+# kaniko pushes {step}-latest, as before 0.17.26.
 importCheck:
   enabled: true
   # Seconds the import may take. A slower import is stopped and only warned about.
   timeoutSeconds: 60
+  # Seconds the whole check pod may take, the image pull included. An image the CI node cannot pull would
+  # otherwise wait in ImagePullBackOff until the build's own deadline; past this the check fails (nothing is
+  # recorded) with Argo's deadline message. A 5 GB CUDA image pulls in minutes, so this is generous.
+  deadlineSeconds: 1800
   # The check imports the step's libraries (torch, for one): memory for that, little CPU. The pod also pulls the
   # step image onto the CI node: a big image takes as long to pull here as on the machine that runs it.
   resources:

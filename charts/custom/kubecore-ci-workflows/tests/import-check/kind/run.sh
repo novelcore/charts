@@ -30,7 +30,7 @@ docker build -q -t f76-register:broken "$IMG" >/dev/null && docker build -q -t f
 
 kind get clusters 2>/dev/null | grep -qx importcheck || kind create cluster --name importcheck --kubeconfig "$KUBECONFIG" --wait 120s \
   || { echo "FAIL: kind create cluster"; exit 1; }
-kind load docker-image --name importcheck f76-register:broken f76-register:fixed >/dev/null
+kind load docker-image --name importcheck f76-register:broken f76-register:fixed >/dev/null || { echo "FAIL: kind load"; exit 1; }
 kubectl label node --all --overwrite platform.kubecore.io/nodegroup-type=ci platform.kubecore.io/project=p >/dev/null
 $K get deploy workflow-controller >/dev/null 2>&1 || {
   kubectl create ns argo
@@ -120,5 +120,10 @@ W=$(submit "")
 ok "$(jq -r .status.phase "$OUT/$W.json")" Succeeded "no image to check: the item succeeds"
 ok "$(jq -r '.status.nodes[] | select(.displayName == "import-check") | .phase' "$OUT/$W.json")" Skipped "no image to check: import-check is skipped"
 
+# Time per check (evidence for the build-time cost): the import-check pod's node, start to end, and what the kubelet
+# said about the image (here it was loaded into kind beforehand, so this is the check without the pull).
+for f in "$OUT"/import-check-*.json; do
+  jq -r '.status.nodes[] | select(.type == "Pod" and (.displayName | startswith("import-check("))) | "  timing: \(.displayName) \(.phase) \(((.finishedAt | fromdate) - (.startedAt | fromdate)))s"' "$f"
+done
 echo "passed: ${PASSED}, failed: ${FAILED} (evidence in ${OUT}; delete the cluster with: kind delete cluster --name importcheck)"
 exit "$FAILED"

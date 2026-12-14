@@ -69,6 +69,7 @@ check "import-check: on the project's CI pool" "{{workflow.parameters.project_na
   "$(tmpl "$ON" import-check '.nodeSelector."platform.kubecore.io/project"')"
 check "import-check: requests memory" "512Mi" "$(tmpl "$ON" import-check '.container.resources.requests.memory')"
 check "import-check: a lost pod is tried again" "2" "$(tmpl "$ON" import-check '.retryStrategy.limit')"
+check "import-check: the pod, pull included, has a deadline" "1800" "$(tmpl "$ON" import-check '.activeDeadlineSeconds')"
 
 # ── build-push: the image the check runs ─────────────────────────────────────
 check "build-push: outputs check_image" "/workspace/check-image" \
@@ -99,6 +100,43 @@ run_build a yes "" zot.svc:5000
 check "build-push: no run registry given: the build registry" "zot.svc:5000/proj/app@sha256:abc" "$IMG"
 run_build compose-and-validate yes node.reg:30500 zot.svc:5000
 check "build-push: compose-and-validate is not checked here (its Dockerfile imports at build time)" "" "$IMG"
+
+# ── {step}-latest moves only after the check (review I-4) ───────────────────
+SRC_ON=$(tmpl "$ON" build-push '.container.args[0]'); SRC_OFF=$(tmpl "$OFF" build-push '.container.args[0]')
+check "build-push: kaniko pushes no -latest tag (on)" "0" "$(printf '%s\n' "$SRC_ON" | grep -c 'destination="${LATEST_IMAGE}"')"
+check "build-push: off: kaniko pushes -latest as before" "1" "$(printf '%s\n' "$SRC_OFF" | grep -c 'destination="${LATEST_IMAGE}"')"
+PATCH=$(tmpl "$ON" patch-images '.container.args[0]')
+check "off: no latest-after-check block" "0" "$(tmpl "$OFF" patch-images '.container.args[0]' | grep -c 'latest-after-check')"
+# EXECUTED: the digest-pin block (auth, ACCEPT headers) followed by the latest-after-check block, against a stub curl
+printf '%s\n' "$PATCH" | awk '/=+ digest-pin-on-build/{on=1} on' \
+  | awk '/=+ latest-after-check/{seen=1} {print} seen && /^ *# =+$/{exit}' \
+  | sed 's|/etc/registry-auth|${AUTH_DIR}|g; s|/tmp/latest\.|${LTMP}/latest.|g' > "$TMP/latest-block.sh"
+check "patch-images: latest-after-check comes after digest-pin" "1" "$(grep -c 'latest-after-check (PRD 2649 F-76)' "$TMP/latest-block.sh")"
+mkdir -p "$TMP/bin" "$TMP/auth" "$TMP/ltmp"; printf u > "$TMP/auth/username"; printf p > "$TMP/auth/password"
+cat > "$TMP/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$CALLS"
+url="${!#}"; out=""; hdr=""; put=""; body=""
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift;; -D) hdr=$2; shift;; -X) [ "$2" = PUT ] && put=1; shift;; --data-binary) body=${2#@}; shift;; esac; shift; done
+case "$url" in
+  */manifests/broken-*) exit 22 ;;
+  */manifests/*-latest) [ -n "$put" ] && { cp "$body" "$PUT_DIR/$(basename "$url")"; exit 0; } ;;
+  */manifests/*) [ -n "$out" ] && printf '{"manifest":"%s"}' "${url##*/}" > "$out"
+                 [ -n "$hdr" ] && printf 'HTTP/1.1 200\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\n\r\n' > "$hdr"
+                 printf 'HTTP/1.1 200\r\nDocker-Content-Digest: sha256:%064d\r\n\r\n' 1 ;;
+esac
+STUB
+chmod +x "$TMP/bin/curl"
+printf '[{"name":"register","path":"steps/register"},{"name":"broken","path":"steps/broken"}]' > "$TMP/changed.json"
+printf 'apiVersion: v1\nkind: ConfigMap\ndata:\n  register: reg.svc:5000/demo:register-t1\n' > "$TMP/images.yaml"
+mkdir -p "$TMP/put"
+sed 's|{{workflow.parameters.build_registry_url}}|reg.svc:5000|' "$TMP/latest-block.sh" > "$TMP/latest-run.sh"
+LOUT=$(PATH="$TMP/bin:$PATH" CALLS="$TMP/calls" PUT_DIR="$TMP/put" AUTH_DIR="$TMP/auth" LTMP="$TMP/ltmp" \
+  IMAGES_PATH="$TMP/images.yaml" IMAGE_REPO=demo IMAGE_TAG=t1 CHANGED_JSON="$TMP/changed.json" sh -e "$TMP/latest-run.sh" 2>&1)
+check "latest-after-check: register-latest is the checked image's manifest, unchanged" '{"manifest":"register-t1"}' "$(cat "$TMP/put/register-latest" 2>/dev/null)"
+has "latest-after-check: PUT with the manifest's own media type" "Content-Type: application/vnd.oci.image.manifest.v1+json" "$(cat "$TMP/calls")"
+has "latest-after-check: a move that fails is a warning" "WARN latest-after-check: broken-latest not moved" "$LOUT"
+check "latest-after-check: nothing is PUT for the step that could not be read" "" "$(ls "$TMP/put" | grep broken)"
 
 # ── the run report: the failed check's own line, not its retry node's ───────
 MSGLINE=$(tmpl "$ON" report '.container.args[0]' | grep 'MSG=$(jq')

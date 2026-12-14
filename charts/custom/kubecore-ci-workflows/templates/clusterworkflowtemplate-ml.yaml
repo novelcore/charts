@@ -1180,7 +1180,9 @@ spec:
           --context="${BUILD_CONTEXT}" \
           --dockerfile="${DOCKERFILE}" \
           --destination="${VERSIONED_IMAGE}" \
+          {{- if not .Values.importCheck.enabled }}
           --destination="${LATEST_IMAGE}" \
+          {{- end }}
           --build-arg="REGISTRY_URL=${REGISTRY}" \
           --build-arg="VERSION=${IMAGE_TAG}" \
           --insecure \
@@ -1196,7 +1198,13 @@ spec:
           --digest-file=/workspace/image-digest \
           "$@"
 
+        {{- if .Values.importCheck.enabled }}
+        # ${STEP_NAME}-latest is NOT pushed here (PRD 2649 F-76): it moves to this image in patch-images, after
+        # every image of the build passed import-check (block latest-after-check).
+        echo "Pushed ${STEP_NAME}: ${VERSIONED_IMAGE}"
+        {{- else }}
         echo "Pushed ${STEP_NAME}: ${VERSIONED_IMAGE} + ${LATEST_IMAGE}"
+        {{- end }}
 
         # The image import-check runs (PRD 2649 F-76): this build's image by its digest, from the registry runs pull
         # from (registry_url, as patch-images records it); the versioned tag when kaniko wrote no digest.
@@ -1289,6 +1297,8 @@ spec:
   # tests/tooling-images allow-lists exactly that one templated image.
   - name: import-check
 {{ include "kubecore-ci-workflows.preemptionRetry" . | indent 4 }}
+    # The pull is inside this deadline: an image the node cannot pull fails the check instead of waiting.
+    activeDeadlineSeconds: {{ int .Values.importCheck.deadlineSeconds }}
     inputs:
       parameters:
       - name: step_name
@@ -2050,6 +2060,33 @@ spec:
           echo "WARN digest-pin: no registry auth — skipped; the record keeps tags, so a run of this app cannot start from a later step until a build pins them"
         fi
         # =====================================================================
+{{- if .Values.importCheck.enabled }}
+
+        # ============ latest-after-check (PRD 2649 F-76) ============
+        # build-push pushes only the versioned tag; {step}-latest moves here, after every image of this build
+        # passed import-check (a failed check fails the build group, so this step never runs). Nothing tags an
+        # unchecked image as latest: digest-pin above falls back to {step}-latest for a pruned tag, and a step
+        # never built yet is seeded as :{step}-latest. The move copies the manifest bytes (same digest) from
+        # {step}-<tag> to {step}-latest through the registry API, with the auth digest-pin uses. A move that
+        # fails is a WARN: {step}-latest stays on the previous (checked) image; the build does not fail.
+        if [ -n "${RU}" ] && [ -n "${BUILD_REGISTRY}" ]; then
+          for LSTEP in $(yq -p=json -o=yaml '.[].name' "${CHANGED_JSON:-/tmp/changed.json}" | tr -d '"'); do
+            if curl -sf -u "${RU}:${RP}" -H "${ACCEPT}" -H "${ACCEPT2}" -H "${ACCEPT3}" -H "${ACCEPT4}" \
+                 -D /tmp/latest.h -o /tmp/latest.m "${MANIFESTS}/${LSTEP}-${IMAGE_TAG}" \
+               && LCT=$(grep -i '^content-type:' /tmp/latest.h | tr -d '\r' | awk '{print $2}' | tail -1) \
+               && [ -n "${LCT}" ] \
+               && curl -sf -X PUT -u "${RU}:${RP}" -H "Content-Type: ${LCT}" --data-binary @/tmp/latest.m \
+                 "${MANIFESTS}/${LSTEP}-latest" >/dev/null; then
+              echo "latest-after-check: ${LSTEP}-latest -> ${LSTEP}-${IMAGE_TAG}"
+            else
+              echo "WARN latest-after-check: ${LSTEP}-latest not moved; it stays on the previous image"
+            fi
+          done
+        else
+          echo "WARN latest-after-check: no registry auth; the steps' -latest tags stay on the previous images"
+        fi
+        # =====================================================================
+{{- end }}
 
         # last-built-sha: the commit this build was for. The per-app CI
         # reconciler CronWorkflow (ml-ci-reconcile) compares it against the
