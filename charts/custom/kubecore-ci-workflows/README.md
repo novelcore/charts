@@ -224,6 +224,7 @@ Compatibility: today's operator renders (callers passing `serviceAccountName` an
 
 ### Changelog
 
+- 0.17.26: each rebuilt step image is import-checked in a pod of that image before `patch-images` records it (PRD 2649 F-76). See "Each step image is import-checked after it is built". New suite `tests/import-check`.
 - 0.16.0: the changes above; new suite `tests/strict-references`.
 - 0.16.2: `check-drift` is capped by a per-cluster semaphore (6) and lists narrowly; its request is 96Mi (`tooling.checkDriftResources`); the pending-reaper lists unfinished workflows only, request 64Mi (`tooling.reaperResources`); new suite `tests/check-drift-cap`.
 - 0.17.1: `patch-images` records each step image with its digest on Artifact Registry too (it only knew the in-cluster registry's user and password, so on Artifact Registry it was skipped and the record kept tags; a run that starts from a later step compares images by digest and was refused). The token is the build service account's, from the metadata server; without one the build still passes and the log says what stops working. New suite `tests/digest-pin` (the block executed against a stub registry). PRD novelcore/kaos#1911, D-52.
@@ -257,6 +258,17 @@ Why: on a dev e2e, about 20 `check-drift` pods of `ml-ci-reconcile` ran at once 
 - **Request.** `tooling.checkDriftResources` (check-drift only; `clusterResources` stays for the non-ML reconciler): 256Mi request (96Mi until 0.17.11; the rest is the executor copy kept in memory), **no limit** (an OOMKill drops a forced re-render). Measured peak in a pod with the same image: 804 MiB before, 40 MiB after for the in-flight list, 75 MiB with a 0.9 MB WorkflowTemplate read on top.
 
 Tests: `tests/check-drift-cap/run.sh` (render guards; the script executed against a stub that refuses an unselected list), `tests/check-drift-cap/kind/run.sh` (real Argo v4.0.6: cap, queue, the reaper, forced runs, mutex).
+
+## Each step image is import-checked after it is built (PRD 2649 F-76, chart 0.17.26)
+
+Why: the PR checks (lint, render) and the build never ran a step image. A step whose image lacked a package its code imports (`import mlflow.sklearn` needs pandas; kaos-lib ships mlflow-skinny) was recorded, and the run failed at that step after the steps before it had run on HPC.
+
+- **What runs.** Each item of the `build-push` matrix of `ml-ci-run` is `build-and-check`: `build-push` (kaniko, unchanged, now also `--digest-file`), then `import-check`, a pod of the image just pushed, by digest, pulled from the registry runs pull from (`registry_url`; the versioned tag if kaniko wrote no digest). It runs `python -c files/import_check.py` in the image's working folder: imports `app.entry` (what a run starts with `python -m app.entry`) and looks up `main` without calling it. The same image runs on the cluster, on HPC and for every item of a matrix step, so one check covers them. compose-and-validate is not checked here (its chart-owned Dockerfile imports what it needs at build time). A step that is not rebuilt is not checked again.
+- **What fails the build.** A module the image does not have, a name a library does not have (`cannot import name`), a syntax error, no `app/entry.py`, a `main` that is not a function. The step fails with one line, also kept as the container's last message, so the build's failed step, the run report on GitHub and the console's build show it: `Step register cannot start: importing app.entry failed: No module named 'pandas' (app/entry.py line 3: import mlflow.sklearn). Add pandas to the dependencies of steps/register (its Dockerfile or requirements file), then push again.` The group fails, so `patch-images` records nothing and the runs keep the images they had.
+- **What only warns.** Anything else top-level code raises (it runs without the run's context and with Python's sockets refused), a missing GPU driver library (`libcuda`, `libnvidia-*`: the CI node has no GPU), an import that takes longer than `importCheck.timeoutSeconds` (60), a crash. The build goes on.
+- **The pod.** No service-account token (the executor has `hera-render-exec`), no secret, no volume, no privilege escalation, all capabilities dropped; on the project's CI pool. `importCheck.resources`: 100m / 512Mi requested, 4Gi limit. Cost: the CI node pulls each rebuilt step image once more. `importCheck.enabled: false` records images unchecked, as before.
+
+Tests: `tests/import-check/run.sh` (wiring, the pod, build-push executed with a stub kaniko, the run report's message, `test_import_check.py` on the script); `tests/import-check/kind/run.sh` (real Argo v4.0.6 in kind with two real step images, the journey's `register` without and with pandas: the item fails with the line as the node message, passes, and is skipped for compose-and-validate). The run report now takes a failed step's message from its pod's node first, so a retried step shows its own line instead of `retryStrategy.expression evaluated to false`.
 
 ## Tests
 
