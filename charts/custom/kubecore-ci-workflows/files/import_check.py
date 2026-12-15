@@ -133,18 +133,27 @@ def wanted_module(missing, where):
     return missing
 
 
+def cut(name, n=60):
+    """A name short enough for the one-line message."""
+    return name if len(name) <= n else name[:n - 3] + "..."
+
+
 def hint_for(missing):
     """What to add for a module the image lacks."""
     top = missing.split(".")[0]
     if top in PACKAGE_OF:
         return "Add %s to" % PACKAGE_OF[top]
     if "." in missing:
-        return "Add the package that provides %s to" % missing
-    return "Add %s to" % missing
+        return "Add the package for %s to" % cut(missing)
+    return "Add %s to" % cut(missing)
 
 
-def fail(line):
+def fail(line, detail=""):
+    """The one line the build records as the step's message (the run report and the console show it whole: the
+    step, what is missing and what to add, well under 300 characters), then the detail on a log line of its own."""
     print(line, flush=True)
+    if detail:
+        print("import check: step %s: detail: %s" % (STEP, detail), flush=True)
     try:
         with open(MESSAGE_FILE, "w") as f:
             f.write(line[:3500])
@@ -211,19 +220,18 @@ def main():
         warn("importing %s raised %s%s. The check runs without the run's context and with Python's network off."
              % (MODULE, error, at))
     elif result["kind"] == "no-entry":
-        fail(head + "%s: the image has no app/entry.py in its working folder. Copy the step's app/ folder into "
-             "the image (COPY app/ ./app/ in %s/Dockerfile), then push again." % (error, FOLDER))
+        fail(head + "no app/entry.py in the image. Add COPY app/ ./app/ to %s/Dockerfile." % FOLDER, error)
     elif result["kind"] == "syntax":
-        fail(head + "%s. Fix the code, then push again." % error)
+        fail(head + "%s. Fix the code, then push again." % cut(error, 120))
     elif result["kind"] == "entry":
-        fail(head + "%s. The platform starts the step with python -m %s." % (error, MODULE))
+        fail(head + "%s. The platform starts the step with python -m %s." % (cut(error, 80), MODULE))
     elif result.get("own"):
         path = result["missing"].replace(".", "/") + ".py"
-        fail(head + "%s: %s is not in the image%s. Copy it with the step's code (%s/Dockerfile), then push again."
-             % (error, path, at, FOLDER))
+        fail(head + "%s is not in the image. Copy it in %s/Dockerfile." % (cut(path), FOLDER), error + at)
     else:
-        fail(head + "importing %s failed: %s%s. %s the dependencies of %s (its Dockerfile or requirements file), "
-             "then push again." % (MODULE, error, at, hint_for(wanted_module(result.get("missing") or "", result.get("where") or "")), FOLDER))
-
+        missing = result.get("missing") or ""
+        fail(head + "no module '%s'. %s %s dependencies." % (cut(missing), hint_for(wanted_module(missing, result.get("where") or "")), FOLDER),
+             "importing %s: %s%s. Put it in %s/Dockerfile or its requirements file, then push again."
+             % (MODULE, error, at, FOLDER))
 
 main()
