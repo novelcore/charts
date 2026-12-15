@@ -105,8 +105,8 @@ ok "$(jq -r .status.phase "$OUT/$W.json")" Failed "broken image: the build item 
 MSG=$(node "$W" import-check message)
 echo "  import-check message: $MSG"
 has "$MSG" "Step register cannot start" "broken image: the message names the step"
-has "$MSG" "importing app.entry failed: No module named 'pandas'" "... the module and the error"
-has "$MSG" "Add pandas to the dependencies of steps/register" "... and what to add"
+has "$MSG" "no module 'pandas'" "... the missing module"
+has "$MSG" "Add pandas to steps/register dependencies." "... and what to add"
 $K logs -l workflows.argoproj.io/workflow="$W" -c main --tail=5 > "$OUT/$W.log" 2>&1
 
 W=$(submit f76-register:fixed)

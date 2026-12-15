@@ -55,10 +55,10 @@ def test_missing_package_fails_with_step_module_and_package(tmp_path):
     assert "Step register cannot start" in r.stdout
     assert "app.entry" in r.stdout
     assert "No module named 'pandas_not_in_this_image_xyz'" in r.stdout
-    assert "Add pandas_not_in_this_image_xyz to the dependencies of steps/register" in r.stdout
+    assert "Add pandas_not_in_this_image_xyz to steps/register dependencies" in r.stdout
     # the line the build shows as the failed step's message
     assert message(tmp_path).startswith("Step register cannot start: ")
-    assert "No module named 'pandas_not_in_this_image_xyz'" in message(tmp_path)
+    assert "no module 'pandas_not_in_this_image_xyz'" in message(tmp_path)
 
 
 def test_missing_package_deep_in_a_library_names_the_line_of_the_step(tmp_path):
@@ -94,7 +94,7 @@ def test_pip_name_of_a_known_module(tmp_path):
         "fake_yaml_user.py": "raise ModuleNotFoundError(\"No module named 'yaml'\", name='yaml')\n"})
     r = check(tmp_path)
     assert r.returncode == 1, r.stdout
-    assert "Add PyYAML to the dependencies of steps/register" in r.stdout
+    assert "Add PyYAML to steps/register dependencies" in r.stdout
 
 
 def test_syntax_error_fails(tmp_path):
@@ -296,7 +296,7 @@ def test_missing_dotted_module_names_it_in_full(tmp_path):
     make_app(tmp_path, "import nsfake_xyz.cloud.storage\n")
     r = check(tmp_path)
     assert r.returncode == 1, r.stdout
-    assert "Add the package that provides nsfake_xyz.cloud.storage to the dependencies of steps/register" in r.stdout
+    assert "Add the package for nsfake_xyz.cloud.storage to steps/register dependencies" in r.stdout
     assert "Add nsfake_xyz to" not in r.stdout
 
 
@@ -308,3 +308,100 @@ def test_main_under_the_main_guard_and_lazy_imports_are_not_checked(tmp_path):
     """)
     r = check(tmp_path)
     assert r.returncode == 0, r.stdout
+
+
+# --- the failure line is short: the run report and the console show it whole (round 3) -----------------------
+# The line the build records as the failed step's message (and prints first) names the step, the missing module
+# and what to add, in that order, well under 300 characters; the long detail follows on its own log line.
+
+SHORT = 200
+
+
+def first_line(r):
+    return next(line for line in r.stdout.splitlines() if line.strip())
+
+
+def assert_short(tmp_path, r):
+    msg = message(tmp_path)
+    assert msg == first_line(r), (msg, r.stdout)
+    assert "\n" not in msg
+    assert len(msg) <= SHORT, (len(msg), msg)
+    return msg
+
+
+def test_short_line_for_a_missing_package_f75_shape(tmp_path):
+    make_app(tmp_path, """
+        import mlflow_like.sklearn  # a long comment that used to push the hint out of the report's 300 characters
+
+        def main():
+            pass
+    """, extra={"mlflow_like/__init__.py": "", "mlflow_like/sklearn.py": "import pandas_not_in_this_image_xyz\n"})
+    r = check(tmp_path, step="hello-world", path="steps/hello_world")
+    assert r.returncode == 1, r.stdout
+    assert assert_short(tmp_path, r) == ("Step hello-world cannot start: no module 'pandas_not_in_this_image_xyz'. "
+                                         "Add pandas_not_in_this_image_xyz to steps/hello_world dependencies.")
+    # the detail stays in the log, on a line the report's error grep does not pick
+    assert "app/entry.py line 2: import mlflow_like.sklearn" in r.stdout
+
+
+def test_short_line_names_the_pip_package(tmp_path):
+    make_app(tmp_path, "import fake_yaml_user\n", extra={
+        "fake_yaml_user.py": "raise ModuleNotFoundError(\"No module named 'yaml'\", name='yaml')\n"})
+    r = check(tmp_path)
+    assert assert_short(tmp_path, r) == \
+        "Step register cannot start: no module 'yaml'. Add PyYAML to steps/register dependencies."
+
+
+def test_short_line_for_a_dotted_module(tmp_path):
+    make_app(tmp_path, "import nsfake_xyz.cloud.storage\n")
+    r = check(tmp_path)
+    assert assert_short(tmp_path, r) == ("Step register cannot start: no module 'nsfake_xyz'. "
+                                         "Add the package for nsfake_xyz.cloud.storage to steps/register dependencies.")
+
+
+def test_short_line_for_the_steps_own_module(tmp_path):
+    make_app(tmp_path, "from app.utils import x\n")
+    r = check(tmp_path)
+    assert assert_short(tmp_path, r) == \
+        "Step register cannot start: app/utils.py is not in the image. Copy it in steps/register/Dockerfile."
+
+
+def test_short_line_for_no_entry(tmp_path):
+    (tmp_path / "other.py").write_text("")
+    r = check(tmp_path)
+    assert assert_short(tmp_path, r) == \
+        "Step register cannot start: no app/entry.py in the image. Add COPY app/ ./app/ to steps/register/Dockerfile."
+
+
+def test_short_line_for_a_syntax_error(tmp_path):
+    make_app(tmp_path, "def main(:\n    pass\n")
+    r = check(tmp_path)
+    msg = assert_short(tmp_path, r)
+    assert msg.startswith("Step register cannot start: SyntaxError in app/entry.py line 1")
+    assert msg.endswith(". Fix the code, then push again.")
+
+
+def test_short_line_for_a_main_that_is_not_callable(tmp_path):
+    make_app(tmp_path, "main = 3\n")
+    r = check(tmp_path)
+    assert assert_short(tmp_path, r).startswith("Step register cannot start: app.entry.main is not a function.")
+
+
+def test_short_line_is_capped_and_keeps_the_hint(tmp_path):
+    long = "m" + "x" * 250
+    make_app(tmp_path, "import %s\n" % long)
+    r = check(tmp_path)
+    msg = assert_short(tmp_path, r)
+    assert msg.startswith("Step register cannot start: no module '")
+    assert msg.endswith(" to steps/register dependencies.")
+
+
+def test_detail_line_avoids_the_report_error_words(tmp_path):
+    # the run report's "Error lines" and engine-record take the last line with these words: the short line
+    make_app(tmp_path, "import pandas_not_in_this_image_xyz\n")
+    r = check(tmp_path)
+    import re
+    hits = [l for l in r.stdout.splitlines()
+            if re.search(r"error|fail|exit (code|status)|exception|traceback|fatal|denied|not found|no such|cannot|unable",
+                         l, re.I)]
+    assert hits == [message(tmp_path)], r.stdout
