@@ -18,8 +18,6 @@ repositories:
   url: https://argoproj.github.io/argo-helm
 - name: ariga
   url: oci://ghcr.io/ariga/charts
-- name: elastic
-  url: https://helm.elastic.co
 - name: percona
   url: https://percona.github.io/percona-helm-charts
 - name: kedacore
@@ -30,14 +28,15 @@ repositories:
   url: https://community-charts.github.io/helm-charts
 - name: strimzi
   url: https://strimzi.io/charts/
-- name: teleport
-  url: https://charts.releases.teleport.dev
 - name: traefik
   url: https://traefik.github.io/charts
 - name: victoria-metrics
   url: https://victoriametrics.github.io/helm-charts
 
 # Charts to sync from external repositories
+# Not mirrored here (restrictive licences, pull from the vendor repo instead):
+# eck-operator (ELv2), everest (bundles PMM, AGPL), minio-operator (AGPL),
+# teleport-cluster and teleport-kube-agent (AGPL / Teleport Community Licence).
 # Leave version empty to always get the latest version
 charts:
 # Crossplane
@@ -83,16 +82,6 @@ charts:
   repository: ariga
   version: "0.7.7"
 
-# ECK Operator
-- name: eck-operator
-  repository: elastic
-  version: "3.0.0"
-
-# Everest
-- name: everest
-  repository: percona
-  version: "1.6.0"
-
 # Grafana Operator
 - name: grafana-operator
   repository: grafana
@@ -107,11 +96,6 @@ charts:
 - name: milvus-operator
   repository: zilliztech
   version: "1.2.5"
-
-# MinIO Operator - REMOVED: has bitnami common dependency with typo causing 401 errors
-# - name: minio-operator
-#   repository: bitnami
-#   version: "0.1.5"
 
 # MLflow - REMOVED: has bitnami postgresql/mysql dependencies causing sync issues
 # - name: mlflow
@@ -142,16 +126,6 @@ charts:
 - name: strimzi-kafka-operator
   repository: strimzi
   version: "0.46.0"
-
-# Teleport Kube Agent
-- name: teleport-kube-agent
-  repository: teleport
-  version: "17.5.2"
-
-# Teleport Cluster
-- name: teleport-cluster
-  repository: teleport
-  version: "17.5.2"
 
 # Traefik
 - name: traefik
